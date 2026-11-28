@@ -803,7 +803,7 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
                     leverage: 30,
                     marginUsd: liveSlotMargin,
                     entryPriceUsd: Number(c.priceUsd || 0),
-                    takeProfitUsd: Number(c.tp2PriceUsd || 0),
+                    takeProfitUsd: Number(c.tpCapPriceUsd || c.tp2PriceUsd || 0),
                     stopLossUsd: Number(c.stopPriceUsd || 0),
                     minRrRatio: 1.15
                   },
@@ -835,18 +835,27 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
               fillRes.currentPriceUsd = liveExec.entryPriceUsd;
               fillRes.quantity = liveExec.qty;
               fillRes.notionalUsd = liveExec.notionalUsd;
-              // 실제 RFQ 체결가 기준으로 TP1(+1.15R 고정) 및 R/R 정밀 재동기화
+              // 실제 RFQ 체결가 기준으로 TP1(+1.15R 고정), 3.5R TP 상한, 0.45R 트레일링 초기값 정밀 재동기화
               const execP = Number(liveExec.entryPriceUsd || fillRes.entryPriceUsd);
               const slP = Number(fillRes.stopPriceUsd);
-              const tp2P = Number(fillRes.tp2PriceUsd);
               const actualRisk = fillRes.direction === 'SHORT' ? (slP - execP) : (execP - slP);
-              const actualRew = fillRes.direction === 'SHORT' ? (execP - tp2P) : (tp2P - execP);
-              if (actualRisk > 0 && actualRew > 0) {
+              fillRes.bestPriceUsd = execP;
+              fillRes.trailingDistR = 0.45;
+              fillRes.trailingStopPriceUsd = null;
+              if (actualRisk > 0) {
                 const prec = execP >= 1000 ? 2 : execP >= 10 ? 3 : execP >= 1 ? 4 : 5;
-                const tp1Dist = Math.min(actualRew, actualRisk * 1.15);
-                const rawTp1 = fillRes.direction === 'SHORT' ? (execP - tp1Dist) : (execP + tp1Dist);
+                const rawTp1 = fillRes.direction === 'SHORT' ? (execP - actualRisk * 1.15) : (execP + actualRisk * 1.15);
+                const rawTpCap = fillRes.direction === 'SHORT'
+                  ? Math.max(execP * 0.5, execP - actualRisk * 3.5)
+                  : (execP + actualRisk * 3.5);
                 fillRes.tp1PriceUsd = Number(rawTp1.toFixed(prec));
-                fillRes.rrRatio = Number((actualRew / actualRisk).toFixed(2));
+                fillRes.tpCapPriceUsd = Number(rawTpCap.toFixed(prec));
+                fillRes.tp2PriceUsd = fillRes.tpCapPriceUsd;
+                const structTp = Number(fillRes.structTp2PriceUsd || fillRes.tp2PriceUsd);
+                const structRew = fillRes.direction === 'SHORT' ? (execP - structTp) : (structTp - execP);
+                if (structRew > 0) {
+                  fillRes.rrRatio = Number((structRew / actualRisk).toFixed(2));
+                }
               }
             }
             const levUsed = Number(fillRes.leverage || 30);
@@ -1446,11 +1455,12 @@ async function pollVariationalPriceAlerts() {
         }
 
         const tp1P = Number(pos.tp1PriceUsd || pos.entryPriceUsd);
-        const tp2P = Number(pos.tp2PriceUsd || pos.entryPriceUsd);
+        const tpCapP = Number(pos.tpCapPriceUsd || pos.tp2PriceUsd || pos.entryPriceUsd);
         const stopP = Number(pos.stopPriceUsd || pos.entryPriceUsd);
         const entryP = Number(pos.entryPriceUsd || curP);
         const riskUnit = Math.abs(entryP - stopP);
-        const lockTriggerPrice = isShort
+        const trailDistR = Number(pos.trailingDistR || 0.45);
+        const baseLockPrice = isShort
           ? (entryP - riskUnit * 1.05)
           : (entryP + riskUnit * 1.05);
         const minProfitPrice = isShort
@@ -1459,36 +1469,60 @@ async function pollVariationalPriceAlerts() {
         const posAgeMs = pos.openedAt ? (Date.now() - new Date(pos.openedAt).getTime()) : 60000;
         const canLatchTp1 = !Number.isFinite(posAgeMs) || posAgeMs >= 45000;
 
+        if (!pos.bestPriceUsd || pos.bestPriceUsd <= 0) {
+          pos.bestPriceUsd = entryP;
+        }
+        if (isShort && curP < pos.bestPriceUsd) {
+          pos.bestPriceUsd = curP;
+          posChanged = true;
+        } else if (!isShort && curP > pos.bestPriceUsd) {
+          pos.bestPriceUsd = curP;
+          posChanged = true;
+        }
+
+        const prec = entryP >= 1000 ? 2 : entryP >= 10 ? 3 : entryP >= 1 ? 4 : 5;
         let shouldClose = false;
         let closeReason = '';
 
         if (isShort) {
-          if (curP <= tp2P) {
+          const trailStopP = Number(Math.min(baseLockPrice, pos.bestPriceUsd + riskUnit * trailDistR).toFixed(prec));
+          if (pos.tp1Reached && pos.trailingStopPriceUsd !== trailStopP) {
+            pos.trailingStopPriceUsd = trailStopP;
+            posChanged = true;
+          }
+          if (curP <= tpCapP) {
             shouldClose = true;
-            closeReason = `출발 기준가(TP2 $${tp2P}) 도달 전량 익절`;
+            closeReason = `3.5R 최대 목표가(TP2 $${tpCapP}) 도달 전량 익절`;
           } else if (curP >= stopP) {
             shouldClose = true;
             closeReason = `스탑헌팅 고점 방어선(SL $${stopP}) 돌파 칼손절`;
+          } else if (pos.tp1Reached && curP >= trailStopP && curP <= minProfitPrice) {
+            shouldClose = true;
+            closeReason = `TP1 돌파 후 0.45R 트레일링 익절 (최저점 $${pos.bestPriceUsd} ➔ 트레일링선 $${trailStopP})`;
           } else if (canLatchTp1 && curP <= tp1P) {
             pos.tp1Reached = true;
+            pos.trailingStopPriceUsd = trailStopP;
             posChanged = true;
-          } else if (pos.tp1Reached && curP >= lockTriggerPrice && curP <= minProfitPrice) {
-            shouldClose = true;
-            closeReason = `1차 목표가(TP1 $${tp1P}) 도달 후 +1.05R 이상 수익 보존 익절`;
           }
         } else {
-          if (curP >= tp2P) {
+          const trailStopP = Number(Math.max(baseLockPrice, pos.bestPriceUsd - riskUnit * trailDistR).toFixed(prec));
+          if (pos.tp1Reached && pos.trailingStopPriceUsd !== trailStopP) {
+            pos.trailingStopPriceUsd = trailStopP;
+            posChanged = true;
+          }
+          if (curP >= tpCapP) {
             shouldClose = true;
-            closeReason = `출발 기준가(TP2 $${tp2P}) 도달 전량 익절`;
+            closeReason = `3.5R 최대 목표가(TP2 $${tpCapP}) 도달 전량 익절`;
           } else if (curP <= stopP) {
             shouldClose = true;
             closeReason = `스탑헌팅 저점 방어선(SL $${stopP}) 이탈 칼손절`;
+          } else if (pos.tp1Reached && curP <= trailStopP && curP >= minProfitPrice) {
+            shouldClose = true;
+            closeReason = `TP1 돌파 후 0.45R 트레일링 익절 (최고점 $${pos.bestPriceUsd} ➔ 트레일링선 $${trailStopP})`;
           } else if (canLatchTp1 && curP >= tp1P) {
             pos.tp1Reached = true;
+            pos.trailingStopPriceUsd = trailStopP;
             posChanged = true;
-          } else if (pos.tp1Reached && curP <= lockTriggerPrice && curP >= minProfitPrice) {
-            shouldClose = true;
-            closeReason = `1차 목표가(TP1 $${tp1P}) 도달 후 +1.05R 이상 수익 보존 익절`;
           }
         }
 
