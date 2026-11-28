@@ -608,7 +608,7 @@ async function executeLiveStopHuntEntry(cand, overrideMarginUsd = undefined) {
     side,
     max_slippage: Number(liveState.maxSlippageBps || 50) / 10000,
     is_reduce_only: false,
-    take_profit: formatPrice(cand.tp2PriceUsd),
+    take_profit: formatPrice(cand.tpCapPriceUsd || cand.tp2PriceUsd),
     tp_is_auto_resize: true,
     tp_use_mark_price: true,
     tp_slippage_limit: '0.01',
