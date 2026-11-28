@@ -282,12 +282,22 @@ async function executeSignalInBg(signal, snapshot, cfg) {
     const tpTarget = Number(signal.takeProfitUsd || 0);
     const slTarget = Number(signal.stopLossUsd || 0);
     const minRr = Number(signal.minRrRatio || 1.15);
+    if (refPrice > 0 && execPrice > 0) {
+      const driftPct = (Math.abs(execPrice - refPrice) / refPrice) * 100;
+      if (driftPct > 0.45) {
+        throw new Error(`호가 급변 안전가드 차단: 스캔 기준가($${refPrice}) 대비 실제 RFQ 호가($${execPrice}) 괴리(${driftPct.toFixed(2)}%) > 0.45%`);
+      }
+    }
     if (tpTarget > 0 && slTarget > 0 && execPrice > 0) {
       const actualRisk = side === 'sell' ? (slTarget - execPrice) : (execPrice - slTarget);
       const actualReward = side === 'sell' ? (execPrice - tpTarget) : (tpTarget - execPrice);
       const actualRR = actualRisk > 0 ? (actualReward / actualRisk) : 0;
+      const stopDistPct = (actualRisk / execPrice) * 100;
       if (actualRisk <= 0 || actualReward <= 0 || actualRR < minRr) {
         throw new Error(`손익비 안전가드 차단: 실시간 호가($${execPrice}) 기준 실제 손익비(1:${actualRR.toFixed(2)}) < 최소(1:${minRr})`);
+      }
+      if (stopDistPct < 0.28) {
+        throw new Error(`손절선 과접근 칼날 진입 차단: 실시간 호가($${execPrice})와 손절가($${slTarget}) 간격(${stopDistPct.toFixed(2)}%) < 0.28%`);
       }
     }
 
