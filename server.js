@@ -622,6 +622,15 @@ async function settleAndNotifyStopHuntPosition(pos, exitPriceUsd, closeReason, t
         }
         if (liveClose?.exitPriceUsd > 0 && !liveClose.alreadyClosedOnVenue) {
           curP = Number(liveClose.exitPriceUsd);
+        } else if (liveClose?.alreadyClosedOnVenue) {
+          // 거래소 네이티브 TP/SL 주문으로 이미 청산된 경우, 지연된 사후 시세가 아닌 실제 거래소 TP/SL 트리거 가격으로 정산
+          const slP = Number(pos.stopPriceUsd || 0);
+          const tp2P = Number(pos.tp2PriceUsd || 0);
+          if (slP > 0 && (closeReason.includes('손절') || (isShort ? curP >= slP : curP <= slP))) {
+            curP = slP;
+          } else if (tp2P > 0 && (closeReason.includes('TP2') || (isShort ? curP <= tp2P : curP >= tp2P))) {
+            curP = tp2P;
+          }
         }
         liveCloseNote = liveClose?.alreadyClosedOnVenue
           ? ' · 실전 거래소 이미 청산됨(TP/SL)'
@@ -1393,10 +1402,13 @@ async function pollVariationalPriceAlerts() {
     const cat = [];
     for (const item of res.data.listings) {
       const tk = String(item.ticker || '').toUpperCase().trim();
-      const mp = Number(item.mark_price || 0);
-      if (!tk || mp <= 0) continue;
-      const bid = Number(item.quotes?.base?.bid || mp);
-      const ask = Number(item.quotes?.base?.ask || mp);
+      const rawMp = Number(item.mark_price || 0);
+      if (!tk || rawMp <= 0) continue;
+      const bid = Number(item.quotes?.base?.bid || rawMp);
+      const ask = Number(item.quotes?.base?.ask || rawMp);
+      const mid = (bid > 0 && ask > 0) ? ((bid + ask) / 2) : rawMp;
+      // 개장 전후 프리마켓 오라클(mark_price)과 실거래 호가(bid/ask) 괴리(0.3% 초과) 시 실거래 중간가 사용
+      const mp = (mid > 0 && Math.abs(rawMp - mid) / mid > 0.003) ? mid : rawMp;
       const vol = Number(item.volume_24h || 0);
       const entry = {
         ticker: tk,
@@ -1441,6 +1453,11 @@ async function pollVariationalPriceAlerts() {
         const lockTriggerPrice = isShort
           ? (entryP - riskUnit * 1.05)
           : (entryP + riskUnit * 1.05);
+        const minProfitPrice = isShort
+          ? (entryP - riskUnit * 0.25)
+          : (entryP + riskUnit * 0.25);
+        const posAgeMs = pos.openedAt ? (Date.now() - new Date(pos.openedAt).getTime()) : 60000;
+        const canLatchTp1 = !Number.isFinite(posAgeMs) || posAgeMs >= 45000;
 
         let shouldClose = false;
         let closeReason = '';
@@ -1452,10 +1469,10 @@ async function pollVariationalPriceAlerts() {
           } else if (curP >= stopP) {
             shouldClose = true;
             closeReason = `스탑헌팅 고점 방어선(SL $${stopP}) 돌파 칼손절`;
-          } else if (curP <= tp1P) {
+          } else if (canLatchTp1 && curP <= tp1P) {
             pos.tp1Reached = true;
             posChanged = true;
-          } else if (pos.tp1Reached && curP >= lockTriggerPrice) {
+          } else if (pos.tp1Reached && curP >= lockTriggerPrice && curP <= minProfitPrice) {
             shouldClose = true;
             closeReason = `1차 목표가(TP1 $${tp1P}) 도달 후 +1.05R 이상 수익 보존 익절`;
           }
@@ -1466,10 +1483,10 @@ async function pollVariationalPriceAlerts() {
           } else if (curP <= stopP) {
             shouldClose = true;
             closeReason = `스탑헌팅 저점 방어선(SL $${stopP}) 이탈 칼손절`;
-          } else if (curP >= tp1P) {
+          } else if (canLatchTp1 && curP >= tp1P) {
             pos.tp1Reached = true;
             posChanged = true;
-          } else if (pos.tp1Reached && curP <= lockTriggerPrice) {
+          } else if (pos.tp1Reached && curP <= lockTriggerPrice && curP >= minProfitPrice) {
             shouldClose = true;
             closeReason = `1차 목표가(TP1 $${tp1P}) 도달 후 +1.05R 이상 수익 보존 익절`;
           }
