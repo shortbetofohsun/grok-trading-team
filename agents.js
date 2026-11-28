@@ -202,9 +202,14 @@ async function fetchVariationalMarketMap() {
       for (const item of res.data.listings) {
         const rawTicker = String(item.ticker || '').toUpperCase();
         const baseTicker = rawTicker.replace(/-(PERP|SWAP)$/i, '');
-        const markPrice = Number(item.mark_price || 0);
-        const bidPrice = Number(item.quotes?.base?.bid || item.quotes?.size_1k?.bid || markPrice);
-        const askPrice = Number(item.quotes?.base?.ask || item.quotes?.size_1k?.ask || markPrice);
+        const rawMarkPrice = Number(item.mark_price || 0);
+        const bidPrice = Number(item.quotes?.base?.bid || item.quotes?.size_1k?.bid || rawMarkPrice);
+        const askPrice = Number(item.quotes?.base?.ask || item.quotes?.size_1k?.ask || rawMarkPrice);
+        const midPrice = (bidPrice > 0 && askPrice > 0) ? ((bidPrice + askPrice) / 2) : rawMarkPrice;
+        // 개장 직후 RWA/ETF 오라클(mark_price)과 실거래 호가(bid/ask)가 0.3% 이상 괴리될 때는 실거래 중간가(midPrice)를 우선 사용
+        const markPrice = (midPrice > 0 && rawMarkPrice > 0 && Math.abs(rawMarkPrice - midPrice) / midPrice > 0.003)
+          ? midPrice
+          : rawMarkPrice;
         const spreadBps = Number(item.base_spread_bps || 0);
         const volume24h = Number(item.volume_24h || 0);
         if (markPrice > 0) {
@@ -283,6 +288,8 @@ function getStopHuntSessionInfo(refDate = new Date()) {
   const nyMinutesTotal = nyHour * 60 + nyMin;
   // 미장 개장 전후 스탑헌팅 킬존: 07:30 ~ 10:30 ET (한국시간 밤 21:30 ~ 00:30 / 서머타임 20:30 ~ 23:30)
   const isNyPreOpenKillzone = !isWeekend && (nyMinutesTotal >= 450 && nyMinutesTotal <= 630);
+  // 미장 정규장 개장 벨 직후 3분(09:29~09:32 ET) 프리마켓->본장 오라클 전환 휩쏘 가드 구간
+  const isNyOpenBellTransition = !isWeekend && (nyMinutesTotal >= 569 && nyMinutesTotal <= 572);
   const isLondonOpenZone = !isWeekend && (nyMinutesTotal >= 150 && nyMinutesTotal <= 270);
 
   // 한국장 개장 스탑헌팅 킬존 (EWY 전용): 평일 아침 08:45 ~ 10:15 KST
@@ -306,6 +313,7 @@ function getStopHuntSessionInfo(refDate = new Date()) {
     isWeekend,
     isKoreaWeekend,
     isNyPreOpenKillzone,
+    isNyOpenBellTransition,
     isKoreaOpenKillzone,
     isLondonOpenZone,
     sessionLabel
@@ -609,6 +617,8 @@ function analyzeStopHuntCandidate(item, candles, sourceName, sessionInfo, varInf
     sessionLabel: sessionInfo.sessionLabel,
     isWeekend: Boolean(sessionInfo.isWeekend),
     isNyPreOpenKillzone: sessionInfo.isNyPreOpenKillzone,
+    isNyOpenBellTransition: Boolean(sessionInfo.isNyOpenBellTransition),
+    isRwaEtf: Boolean(item.yahoo && !item.hlCoin),
     isKoreaOpenKillzone: Boolean(sessionInfo.isKoreaOpenKillzone),
     isKoreaSessionActive,
     priceUsd: formatPricePrecise(execPrice),
@@ -741,6 +751,18 @@ async function runVetAgent(candidates, config) {
         decision: 'REJECT',
         failedRule: 6,
         reason: `${waitReason} (현재 90분 변동 ${moveSign}, 목표 ±${cand.minHuntPct}%~±${cand.maxHuntPct}%)`,
+        candidate: cand
+      });
+      continue;
+    }
+
+    if (cand.isRwaEtf && cand.isNyOpenBellTransition && !config?.allowOutsideKillzone) {
+      vetResults.push({
+        symbol: cand.symbol,
+        contract: cand.contract,
+        decision: 'REJECT',
+        failedRule: 6,
+        reason: `[개장 벨 오라클 전환 가드] 미장 정규장 개장 직후 3분(09:29~09:32 ET) 동안은 RWA/ETF 프리마켓→본장 호가 동기화 대기로 진입을 보류합니다`,
         candidate: cand
       });
       continue;
@@ -1038,6 +1060,11 @@ async function checkContractRiskLive(contractOrSymbol, posObj = null) {
   const lockTriggerPrice = dir === 'SHORT'
     ? (entryP - riskUnit * 1.05)
     : (entryP + riskUnit * 1.05);
+  const minProfitPrice = dir === 'SHORT'
+    ? (entryP - riskUnit * 0.25)
+    : (entryP + riskUnit * 0.25);
+  const posAgeMs = posObj?.openedAt ? (Date.now() - new Date(posObj.openedAt).getTime()) : 60000;
+  const canLatchTp1 = !Number.isFinite(posAgeMs) || posAgeMs >= 45000;
 
   if (dir === 'SHORT') {
     if (currentPrice <= tp2P) {
@@ -1046,10 +1073,10 @@ async function checkContractRiskLive(contractOrSymbol, posObj = null) {
     } else if (currentPrice >= stopP) {
       action = 'CLOSE';
       reason = `[SHORT ${lev}x 칼손절] 스탑헌팅 고점 방어선(SL $${stopP}) 재돌파 즉시 손절 (${lev}x ROE ${pnlPct}%)`;
-    } else if (posObj.tp1Reached && currentPrice >= lockTriggerPrice) {
+    } else if (posObj.tp1Reached && currentPrice >= lockTriggerPrice && currentPrice <= minProfitPrice) {
       action = 'CLOSE';
       reason = `[SHORT ${lev}x 1차익절 확정] TP1 도달 후 +1.05R 방어선($${formatPricePrecise(lockTriggerPrice)}) 수익 보존 익절 (${lev}x ROE ${pnlPct >= 0 ? '+' : ''}${pnlPct}%)`;
-    } else if (currentPrice <= tp1P) {
+    } else if (canLatchTp1 && currentPrice <= tp1P) {
       posObj.tp1Reached = true;
       if (candleBullish) {
         action = 'CLOSE';
@@ -1063,10 +1090,10 @@ async function checkContractRiskLive(contractOrSymbol, posObj = null) {
     } else if (currentPrice <= stopP) {
       action = 'CLOSE';
       reason = `[LONG ${lev}x 칼손절] 스탑헌팅 저점 방어선(SL $${stopP}) 재이탈 즉시 손절 (${lev}x ROE ${pnlPct}%)`;
-    } else if (posObj.tp1Reached && currentPrice <= lockTriggerPrice) {
+    } else if (posObj.tp1Reached && currentPrice <= lockTriggerPrice && currentPrice >= minProfitPrice) {
       action = 'CLOSE';
       reason = `[LONG ${lev}x 1차익절 확정] TP1 도달 후 +1.05R 방어선($${formatPricePrecise(lockTriggerPrice)}) 수익 보존 익절 (${lev}x ROE ${pnlPct >= 0 ? '+' : ''}${pnlPct}%)`;
-    } else if (currentPrice >= tp1P) {
+    } else if (canLatchTp1 && currentPrice >= tp1P) {
       posObj.tp1Reached = true;
       if (!candleBullish) {
         action = 'CLOSE';
