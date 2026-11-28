@@ -556,10 +556,11 @@ function analyzeStopHuntCandidate(item, candles, sourceName, sessionInfo, varInf
     ? (isUpHunt ? lastCandle.close <= lastCandle.open : lastCandle.close >= lastCandle.open)
     : true;
 
-  // 6) 반대 포지션 진입 시 구조적 손절가(SL) · 1차 수익보존선(TP1 = +1.15R) · 2차 최종 목표가(TP2 = max(targetRR * Risk, 구조적 회귀)) 산출
+  // 6) 반대 포지션 진입 시 구조적 손절가(SL 1.0x) · 1차 수익보존선(TP1 = +1.15R) · 구조적 목표가(TP2) · 트레일링 최대 상한(TP Cap = +3.5R) 산출
   let stopPriceUsd = 0;
   let tp1PriceUsd = 0;
   let tp2PriceUsd = 0;
+  let tpCapPriceUsd = 0;
 
   if (direction === 'SHORT') {
     const highBound = Math.max(windowHigh, markPrice, execPrice);
@@ -571,16 +572,18 @@ function analyzeStopHuntCandidate(item, candles, sourceName, sessionInfo, varInf
     const finalTargetDist = Math.max(effStopDist * targetRR, structDist);
     tp2PriceUsd = formatPricePrecise(execPrice - finalTargetDist);
     tp1PriceUsd = formatPricePrecise(execPrice - effStopDist * 1.15);
+    tpCapPriceUsd = formatPricePrecise(Math.max(execPrice * 0.5, Math.min(tp2PriceUsd, execPrice - effStopDist * 3.5)));
   } else {
     const lowBound = Math.min(windowLow, markPrice, execPrice);
     const rawStop = lowBound * (1 - (item.stopBufferPct || 0.25) / 100);
-    const effStopDist = Math.max(execPrice * 0.0015, Math.min(Math.abs(rawStop - execPrice), huntRange * slCapRatio));
+    const effStopDist = Math.max(execPrice * 0.0015, Math.min(Math.abs(execPrice - rawStop), huntRange * slCapRatio));
     stopPriceUsd = formatPricePrecise(execPrice - effStopDist);
     const structTarget = Math.max(anchorPrice, bbMid);
     const structDist = Math.max(0, structTarget - execPrice);
     const finalTargetDist = Math.max(effStopDist * targetRR, structDist);
     tp2PriceUsd = formatPricePrecise(execPrice + finalTargetDist);
     tp1PriceUsd = formatPricePrecise(execPrice + effStopDist * 1.15);
+    tpCapPriceUsd = formatPricePrecise(Math.max(tp2PriceUsd, execPrice + effStopDist * 3.5));
   }
 
   const signedReward = direction === 'LONG' ? (tp2PriceUsd - execPrice) : (execPrice - tp2PriceUsd);
@@ -663,6 +666,8 @@ function analyzeStopHuntCandidate(item, candles, sourceName, sessionInfo, varInf
     btRR: item.btRR || 1.50,
     tp1PriceUsd,
     tp2PriceUsd,
+    tpCapPriceUsd,
+    trailingDistR: 0.45,
     stopPriceUsd,
     tp1RrRatio,
     rrRatio,
@@ -985,7 +990,12 @@ function runFillsAgent(candidate, sizeResult) {
     anchorPriceUsd: candidate.anchorPriceUsd || entryPriceUsd,
     extremePriceUsd: candidate.extremePriceUsd || entryPriceUsd,
     tp1PriceUsd: candidate.tp1PriceUsd || (direction === 'SHORT' ? Number((entryPriceUsd * 0.992).toFixed(4)) : Number((entryPriceUsd * 1.008).toFixed(4))),
-    tp2PriceUsd: candidate.tp2PriceUsd || (direction === 'SHORT' ? Number((entryPriceUsd * 0.985).toFixed(4)) : Number((entryPriceUsd * 1.015).toFixed(4))),
+    tp2PriceUsd: candidate.tpCapPriceUsd || candidate.tp2PriceUsd || (direction === 'SHORT' ? Number((entryPriceUsd * 0.985).toFixed(4)) : Number((entryPriceUsd * 1.015).toFixed(4))),
+    structTp2PriceUsd: candidate.tp2PriceUsd || (direction === 'SHORT' ? Number((entryPriceUsd * 0.985).toFixed(4)) : Number((entryPriceUsd * 1.015).toFixed(4))),
+    tpCapPriceUsd: candidate.tpCapPriceUsd || candidate.tp2PriceUsd || (direction === 'SHORT' ? Number((entryPriceUsd * 0.975).toFixed(4)) : Number((entryPriceUsd * 1.025).toFixed(4))),
+    trailingDistR: Number(candidate.trailingDistR || 0.45),
+    bestPriceUsd: entryPriceUsd,
+    trailingStopPriceUsd: null,
     stopPriceUsd: candidate.stopPriceUsd || (direction === 'SHORT' ? Number((entryPriceUsd * 1.006).toFixed(4)) : Number((entryPriceUsd * 0.994).toFixed(4))),
     rrRatio: candidate.rrRatio || 2.2,
     btWinRate: candidate.btWinRate || 60.0,
@@ -1057,48 +1067,52 @@ async function checkContractRiskLive(contractOrSymbol, posObj = null) {
   let reason = `[${dir} ${lev}x] 스탑헌팅 출발점($${tp2P}) 회귀 대기 중 (${lev}x ROE ${pnlPct >= 0 ? '+' : ''}${pnlPct}%)`;
 
   const riskUnit = Math.abs(entryP - stopP);
-  const lockTriggerPrice = dir === 'SHORT'
+  const baseLockPrice = dir === 'SHORT'
     ? (entryP - riskUnit * 1.05)
     : (entryP + riskUnit * 1.05);
   const minProfitPrice = dir === 'SHORT'
     ? (entryP - riskUnit * 0.25)
     : (entryP + riskUnit * 0.25);
+  const trailDistR = Number(posObj.trailingDistR || 0.45);
+  const tpCapP = Number(posObj.tpCapPriceUsd || tp2P || entryP);
   const posAgeMs = posObj?.openedAt ? (Date.now() - new Date(posObj.openedAt).getTime()) : 60000;
   const canLatchTp1 = !Number.isFinite(posAgeMs) || posAgeMs >= 45000;
 
+  if (!posObj.bestPriceUsd || posObj.bestPriceUsd <= 0) posObj.bestPriceUsd = entryP;
+  if (dir === 'SHORT' && currentPrice < posObj.bestPriceUsd) posObj.bestPriceUsd = currentPrice;
+  if (dir === 'LONG' && currentPrice > posObj.bestPriceUsd) posObj.bestPriceUsd = currentPrice;
+
   if (dir === 'SHORT') {
-    if (currentPrice <= tp2P) {
+    const trailStopP = formatPricePrecise(Math.min(baseLockPrice, posObj.bestPriceUsd + riskUnit * trailDistR));
+    if (posObj.tp1Reached) posObj.trailingStopPriceUsd = trailStopP;
+    if (currentPrice <= tpCapP) {
       action = 'CLOSE';
-      reason = `[SHORT ${lev}x 평균회귀 완승] 출발 기준가(TP2 $${tp2P}) 완전 복귀 전량 익절 (${lev}x ROE +${pnlPct}%)`;
+      reason = `[SHORT ${lev}x 3.5R 상한 완승] 최대 목표가(TP2 $${tpCapP}) 도달 전량 익절 (${lev}x ROE +${pnlPct}%)`;
     } else if (currentPrice >= stopP) {
       action = 'CLOSE';
       reason = `[SHORT ${lev}x 칼손절] 스탑헌팅 고점 방어선(SL $${stopP}) 재돌파 즉시 손절 (${lev}x ROE ${pnlPct}%)`;
-    } else if (posObj.tp1Reached && currentPrice >= lockTriggerPrice && currentPrice <= minProfitPrice) {
+    } else if (posObj.tp1Reached && currentPrice >= trailStopP && currentPrice <= minProfitPrice) {
       action = 'CLOSE';
-      reason = `[SHORT ${lev}x 1차익절 확정] TP1 도달 후 +1.05R 방어선($${formatPricePrecise(lockTriggerPrice)}) 수익 보존 익절 (${lev}x ROE ${pnlPct >= 0 ? '+' : ''}${pnlPct}%)`;
+      reason = `[SHORT ${lev}x 0.45R 트레일링 익절] 최저점 $${posObj.bestPriceUsd} ➔ 트레일링선 $${trailStopP} 반등 수익 확정 (${lev}x ROE ${pnlPct >= 0 ? '+' : ''}${pnlPct}%)`;
     } else if (canLatchTp1 && currentPrice <= tp1P) {
       posObj.tp1Reached = true;
-      if (candleBullish) {
-        action = 'CLOSE';
-        reason = `[SHORT ${lev}x 1차익절 확정] TP1 $${tp1P} (+1.20R 이상) 도달 후 반등 캔들 출현 수익 확정 (${lev}x ROE +${pnlPct}%)`;
-      }
+      posObj.trailingStopPriceUsd = trailStopP;
     }
   } else {
-    if (currentPrice >= tp2P) {
+    const trailStopP = formatPricePrecise(Math.max(baseLockPrice, posObj.bestPriceUsd - riskUnit * trailDistR));
+    if (posObj.tp1Reached) posObj.trailingStopPriceUsd = trailStopP;
+    if (currentPrice >= tpCapP) {
       action = 'CLOSE';
-      reason = `[LONG ${lev}x 평균회귀 완승] 출발 기준가(TP2 $${tp2P}) 완전 복귀 전량 익절 (${lev}x ROE +${pnlPct}%)`;
+      reason = `[LONG ${lev}x 3.5R 상한 완승] 최대 목표가(TP2 $${tpCapP}) 도달 전량 익절 (${lev}x ROE +${pnlPct}%)`;
     } else if (currentPrice <= stopP) {
       action = 'CLOSE';
       reason = `[LONG ${lev}x 칼손절] 스탑헌팅 저점 방어선(SL $${stopP}) 재이탈 즉시 손절 (${lev}x ROE ${pnlPct}%)`;
-    } else if (posObj.tp1Reached && currentPrice <= lockTriggerPrice && currentPrice >= minProfitPrice) {
+    } else if (posObj.tp1Reached && currentPrice <= trailStopP && currentPrice >= minProfitPrice) {
       action = 'CLOSE';
-      reason = `[LONG ${lev}x 1차익절 확정] TP1 도달 후 +1.05R 방어선($${formatPricePrecise(lockTriggerPrice)}) 수익 보존 익절 (${lev}x ROE ${pnlPct >= 0 ? '+' : ''}${pnlPct}%)`;
+      reason = `[LONG ${lev}x 0.45R 트레일링 익절] 최고점 $${posObj.bestPriceUsd} ➔ 트레일링선 $${trailStopP} 눌림 수익 확정 (${lev}x ROE ${pnlPct >= 0 ? '+' : ''}${pnlPct}%)`;
     } else if (canLatchTp1 && currentPrice >= tp1P) {
       posObj.tp1Reached = true;
-      if (!candleBullish) {
-        action = 'CLOSE';
-        reason = `[LONG ${lev}x 1차익절 확정] TP1 $${tp1P} (+1.20R 이상) 도달 후 음봉 출현 수익 확정 (${lev}x ROE +${pnlPct}%)`;
-      }
+      posObj.trailingStopPriceUsd = trailStopP;
     }
   }
 
