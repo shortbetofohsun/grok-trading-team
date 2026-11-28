@@ -377,16 +377,27 @@
       Number(signal.entryPriceUsd || signal.estPriceUsd || 0)
     );
 
-    // 실전 호가(execPrice) 수령 직후 슬리피지·호가 괴리로 인해 손익비가 1.15 미만으로 무너졌으면 즉시 주문 취소!
+    // 실전 호가(execPrice) 수령 직후 슬리피지·호가 괴리 및 칼날 손절선 과접근 차단 가드
     const tpTarget = Number(signal.takeProfitUsd || 0);
     const slTarget = Number(signal.stopLossUsd || 0);
+    const scanRefPrice = Number(signal.entryPriceUsd || signal.estPriceUsd || 0);
     const minRr = Number(signal.minRrRatio || 1.15);
+    if (scanRefPrice > 0 && built.execPrice > 0) {
+      const driftPct = (Math.abs(built.execPrice - scanRefPrice) / scanRefPrice) * 100;
+      if (driftPct > 0.45) {
+        throw new Error(`호가 급변 안전가드 차단: 스캔 기준가($${scanRefPrice}) 대비 실제 RFQ 호가($${built.execPrice}) 괴리(${driftPct.toFixed(2)}%)가 0.45%를 초과해 진입을 취소했습니다.`);
+      }
+    }
     if (tpTarget > 0 && slTarget > 0 && built.execPrice > 0) {
       const actualRisk = side === 'sell' ? (slTarget - built.execPrice) : (built.execPrice - slTarget);
       const actualReward = side === 'sell' ? (built.execPrice - tpTarget) : (tpTarget - built.execPrice);
       const actualRR = actualRisk > 0 ? (actualReward / actualRisk) : 0;
+      const stopDistPct = (actualRisk / built.execPrice) * 100;
       if (actualRisk <= 0 || actualReward <= 0 || actualRR < minRr) {
         throw new Error(`손익비 안전가드 차단: 실시간 호가($${built.execPrice}) 기준 실제 손익비(1:${actualRR.toFixed(2)})가 최소 기준(1:${minRr}) 미만으로 하락해 진입을 취소했습니다.`);
+      }
+      if (stopDistPct < 0.28) {
+        throw new Error(`손절선 과접근 칼날 진입 차단: 실시간 호가($${built.execPrice})와 손절가($${slTarget}) 간격(${stopDistPct.toFixed(2)}%)이 최소 기준(0.28%) 미만으로 좁아져 진입을 취소했습니다.`);
       }
     }
 
