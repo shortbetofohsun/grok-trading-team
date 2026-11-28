@@ -10,6 +10,14 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+
+// 로컬 Windows 환경에서 일시적 네트워크 끊김·OneDrive 파일 잠금·미처리 Promise 오류로 서버가 강제 종료되지 않도록 전역 방어
+process.on('uncaughtException', (err) => {
+  console.error('[Global Guard] uncaughtException (서버 유지됨):', err?.stack || err?.message || err);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('[Global Guard] unhandledRejection (서버 유지됨):', reason?.stack || reason?.message || reason);
+});
 const {
   STOPHUNT_UNIVERSE,
   getStopHuntSessionInfo,
@@ -289,6 +297,7 @@ if (fs.existsSync(STATE_FILE)) {
   }
 }
 
+let saveRetryTimer = null;
 function saveState() {
   try {
     const cleanCopy = {
@@ -302,7 +311,28 @@ function saveState() {
     };
     fs.writeFileSync(STATE_FILE, JSON.stringify(cleanCopy, null, 2), 'utf-8');
   } catch (err) {
-    console.error('Failed to save state:', err.message);
+    // OneDrive 동기화 중 일시적 EBUSY/EPERM 잠금 시 400ms 후 1회 안전 재시도
+    if (/EBUSY|EPERM|EACCES/i.test(String(err?.code || err?.message || '')) && !saveRetryTimer) {
+      saveRetryTimer = setTimeout(() => {
+        saveRetryTimer = null;
+        try {
+          const retryCopy = {
+            ...state,
+            integrations: {
+              geminiModel: state.integrations?.geminiModel || 'gemini-3.5-flash',
+              telegramBotUsername: state.integrations?.telegramBotUsername || '@dytradingdemo_bot',
+              telegramEnabled: Boolean(state.integrations?.telegramEnabled ?? true),
+              lastTelegramSentAt: state.integrations?.lastTelegramSentAt || null
+            }
+          };
+          fs.writeFileSync(STATE_FILE, JSON.stringify(retryCopy, null, 2), 'utf-8');
+        } catch (retryErr) {
+          console.error('Failed to save state (retry):', retryErr.message);
+        }
+      }, 400);
+    } else {
+      console.error('Failed to save state:', err.message);
+    }
   }
 }
 
@@ -2351,7 +2381,7 @@ function startServer(port = 3000) {
     state.wmPort = actualPort;
     saveState();
     console.log(`================================================================`);
-    console.log(`⚡ Variational 10x 스탑헌팅 봇 & 🎯 옵션 지지·저항선 핵심수치 v4.0`);
+    console.log(`⚡ Variational 30x 스탑헌팅 봇 (C1 트레일링 · 무중단 가드) v4.2`);
     console.log(`🌐 주소: http://localhost:${actualPort}`);
     console.log(`================================================================`);
 
