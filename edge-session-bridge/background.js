@@ -257,11 +257,13 @@ async function executeSignalInBg(signal, snapshot, cfg) {
       } catch {}
     }
 
+    const rawSizeMult = Number(signal.sizeMultiplier ?? 1.0);
+    const sizeMult = Number.isFinite(rawSizeMult) ? Math.max(0.2, Math.min(1.0, rawSizeMult)) : 1.0;
     const bal = Number(snapshot.balanceUsd || 0);
     const rawUsed = Number(snapshot.marginUsage || 0);
     const usedMarginUsd = rawUsed > 1.5 ? rawUsed : (bal > 0 && rawUsed > 0 && rawUsed <= 1.5 ? bal * rawUsed : 0);
     const autoThirdMargin = bal > 0
-      ? Number(((bal * 0.96) / maxSlots).toFixed(2))
+      ? Number((((bal * 0.96) / maxSlots) * sizeMult).toFixed(2))
       : Number(signal.marginUsd || cfg?.orderMarginUsd || 33);
     const freeMargin = bal > usedMarginUsd ? Number(((bal - usedMarginUsd) * 0.95).toFixed(2)) : autoThirdMargin;
     let marginUsd = Math.max(5, Math.min(autoThirdMargin, freeMargin > 5 ? freeMargin : autoThirdMargin));

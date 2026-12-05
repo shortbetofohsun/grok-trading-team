@@ -356,12 +356,14 @@
       }
     }
 
-    // 진짜 3분할: 실시간 계좌 잔고의 정확히 1/3(×0.96 수수료 여유)을 배분하되 가용 증거금 내로 안전 조정
+    // 진짜 3분할 × 방어 비중 계수(sizeMultiplier: 1.0 / 0.65 / 0.50 / 0.35): 실시간 계좌 잔고 1/3에 추세방어 비중 적용
+    const rawSizeMult = Number(signal.sizeMultiplier ?? 1.0);
+    const sizeMult = Number.isFinite(rawSizeMult) ? Math.max(0.2, Math.min(1.0, rawSizeMult)) : 1.0;
     const bal = Number(freshSnapshot.balanceUsd || snapshot?.balanceUsd || 0);
     const rawUsed = Number(freshSnapshot.marginUsage || 0);
     const usedMarginUsd = rawUsed > 1.5 ? rawUsed : (bal > 0 && rawUsed > 0 && rawUsed <= 1.5 ? bal * rawUsed : 0);
     const autoThirdMargin = bal > 0
-      ? Number(((bal * 0.96) / maxSlots).toFixed(2))
+      ? Number((((bal * 0.96) / maxSlots) * sizeMult).toFixed(2))
       : Number(signal.marginUsd || cfg?.orderMarginUsd || 33);
     const freeMargin = bal > usedMarginUsd
       ? Number(((bal - usedMarginUsd) * 0.95).toFixed(2))

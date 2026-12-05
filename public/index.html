@@ -275,6 +275,31 @@
           </div>
         </div>
 
+        <!-- 상승장·하락장 3중 방어 엔진 패널 (HTF 레짐 · 서킷브레이커 · 클러스터 캡) -->
+        <div id="defenseControlPanel" class="rounded-xl bg-binanceDark/90 border border-binanceBorder p-3.5 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <i class="fa-solid fa-shield-virus text-binanceYellow text-xs"></i>
+              <span class="text-xs font-bold text-white">상승장·하락장 방어 엔진</span>
+              <span id="defenseActiveBadge" class="px-2 py-0.5 rounded text-[10px] font-bold mono bg-binanceYellow/20 text-binanceYellow border border-binanceYellow/40">변동성적응 (기본)</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-1 text-[10px] font-bold">
+              <button onclick="setDefenseMode('adaptive')" id="defBtn_adaptive" class="px-2.5 py-1 rounded-lg bg-binanceYellow text-black transition">변동성적응</button>
+              <button onclick="setDefenseMode('balanced')" id="defBtn_balanced" class="px-2.5 py-1 rounded-lg bg-binanceCard text-gray-400 hover:text-white border border-binanceBorder transition">밸런스</button>
+              <button onclick="setDefenseMode('strict')" id="defBtn_strict" class="px-2.5 py-1 rounded-lg bg-binanceCard text-gray-400 hover:text-white border border-binanceBorder transition">엄격</button>
+              <button onclick="setDefenseMode('off')" id="defBtn_off" class="px-2.5 py-1 rounded-lg bg-binanceCard text-gray-400 hover:text-white border border-binanceBorder transition">OFF</button>
+            </div>
+          </div>
+          <div id="defenseDescText" class="text-[11px] text-gray-400">
+            ±3 극단 원웨이 차단 · ±2 35% · ±1 65% · 순추세/박스 100% (변동성장 수익 보존)
+          </div>
+          <div class="flex flex-wrap items-center gap-2 text-[10px] mono">
+            <span id="circuitLongPill" class="px-2 py-0.5 rounded bg-binanceCard border border-binanceBorder text-binanceGreen">LONG 서킷: 정상 (0/2)</span>
+            <span id="circuitShortPill" class="px-2 py-0.5 rounded bg-binanceCard border border-binanceBorder text-binanceGreen">SHORT 서킷: 정상 (0/2)</span>
+            <span id="clusterCapPill" class="px-2 py-0.5 rounded bg-binanceCard border border-binanceBorder text-gray-300">동방향 최대 2슬롯 · 크립토 동방향 1슬롯 캡</span>
+          </div>
+        </div>
+
         <!-- 7 Elite Variational Futures Scan Table -->
         <div class="overflow-x-auto rounded-xl border border-binanceBorder bg-binanceDark/60">
           <div id="stopHuntTableWrap"></div>
@@ -313,6 +338,10 @@
             <div class="p-3 rounded-xl bg-binanceDark border border-binanceBorder">
               <div class="font-bold text-white mb-1">2. 실시간 3초 익절(TP1/TP2) · 손절(SL) 알림</div>
               <div class="text-gray-400">Variational 실시간 호가로 3초마다 TP1/TP2 및 SL 도달 여부를 감시하여 체결 즉시 텔레그램 알림과 하단 스탑헌팅 최종수익률을 전송합니다.</div>
+            </div>
+            <div class="p-3 rounded-xl bg-binanceDark border border-binanceBorder sm:col-span-2">
+              <div class="font-bold text-binanceYellow mb-1">3. 상승장·하락장 3중 변동성적응 방어 (기본값)</div>
+              <div class="text-gray-400">1H EMA20/50 + 일봉 20EMA + 4H 기울기(-3~+3)로 장세를 판별합니다. 변동성장의 수익 기회를 살리기 위해 극단 원웨이(±3)만 차단하고, 강한 역추세(±2)는 35% · 완만 역추세(±1)는 65% · 순추세/박스는 100%로 비중 차등 진입합니다. 추가로 4시간 동방향 2연손절 서킷브레이커와 크립토 동방향 1슬롯 몰빵 캡이 작동합니다.</div>
             </div>
           </div>
           <div class="overflow-x-auto rounded-xl border border-binanceBorder bg-binanceDark">
@@ -1438,6 +1467,7 @@
         stopHuntUniverse = data.stopHuntUniverse || [];
         renderHeader(data.sessionInfo, data.stopHuntPerformance);
         if (data.liveStatus) renderLiveStatus(data.liveStatus);
+        if (data.defenseStatus) renderDefenseStatus(data.defenseStatus);
         renderStopHuntTable();
         renderPositionsAndLogs();
         renderBacktestRefTable();
@@ -1522,6 +1552,18 @@
               else shortReason = `꼬리 대기 (<${c.minWickPct}%)`;
             }
             else if (r.failedRule === 5) shortReason = '손익비 미달';
+            else if (r.failedRule === 7) shortReason = `추세 방어 차단 (HTF ${c.htfRegime?.score ?? 0})`;
+
+            const htf = c.htfRegime || {};
+            const htfSc = Number(htf.score || 0);
+            const htfScStr = `${htfSc > 0 ? '+' : ''}${htfSc}`;
+            const multPct = Math.round(Number(htf.sizeMultiplier ?? 1) * 100);
+            const htfColor = htf.blocked
+              ? 'text-binanceRed'
+              : (multPct < 100 ? 'text-amber-400' : (htf.isAligned ? 'text-binanceGreen' : 'text-gray-400'));
+            const htfTag = htf.blocked
+              ? `HTF ${htfScStr} · 차단`
+              : `HTF ${htfScStr} · 비중 ${multPct}%`;
 
             return `<tr class="hover:bg-binanceCard/40 transition">
               <td class="py-2.5 px-3">
@@ -1542,8 +1584,9 @@
               </td>
               <td class="py-2.5 px-3">
                 <span class="px-2 py-0.5 rounded text-[10px] font-bold mono ${isShort ? 'bg-binanceRed/20 text-binanceRed border border-binanceRed/30' : 'bg-binanceGreen/20 text-binanceGreen border border-binanceGreen/30'}">
-                  ${isShort ? '매도 SHORT' : '매수 LONG'} ${Number(sig.leverage || 30)}x
+                  ${isShort ? '매도 SHORT' : '매수 LONG'} ${Number(c.leverage || 30)}x
                 </span>
+                <div class="text-[10px] mono mt-0.5 font-semibold ${htfColor}">${escapeHtml(htfTag)}</div>
               </td>
               <td class="py-2.5 px-3 mono">
                 <span class="text-gray-200">TP2 <b>$${c.tp2PriceUsd ?? '-'}</b></span>
@@ -1891,6 +1934,79 @@
       } catch (e) {
         box.textContent = `오류: ${e.message}`;
         btn.disabled = false;
+      }
+    }
+
+    // =========================================================================
+    // 2-1. 상승장·하락장 3중 방어 엔진 컨트롤러
+    // =========================================================================
+    function renderDefenseStatus(defSt) {
+      if (!defSt) return;
+      const cfg = defSt.config || {};
+      const activeMode = cfg.mode || 'adaptive';
+      const meta = defSt.modeMeta || {};
+
+      const badge = document.getElementById('defenseActiveBadge');
+      if (badge) {
+        badge.textContent = meta.label || '변동성적응 (기본)';
+        badge.className = activeMode === 'off'
+          ? 'px-2 py-0.5 rounded text-[10px] font-bold mono bg-binanceBorder text-gray-400'
+          : 'px-2 py-0.5 rounded text-[10px] font-bold mono bg-binanceYellow/20 text-binanceYellow border border-binanceYellow/40';
+      }
+
+      const desc = document.getElementById('defenseDescText');
+      if (desc && meta.description) desc.textContent = meta.description;
+
+      for (const m of ['adaptive', 'balanced', 'strict', 'off']) {
+        const btn = document.getElementById(`defBtn_${m}`);
+        if (!btn) continue;
+        btn.className = m === activeMode
+          ? 'px-2.5 py-1 rounded-lg bg-binanceYellow text-black transition'
+          : 'px-2.5 py-1 rounded-lg bg-binanceCard text-gray-400 hover:text-white border border-binanceBorder transition';
+      }
+
+      const cL = defSt.circuit?.LONG || { locked: false, recentSlCount: 0, limit: 2, unlockInMin: 0 };
+      const cS = defSt.circuit?.SHORT || { locked: false, recentSlCount: 0, limit: 2, unlockInMin: 0 };
+      const longPill = document.getElementById('circuitLongPill');
+      const shortPill = document.getElementById('circuitShortPill');
+      if (longPill) {
+        longPill.textContent = cL.locked
+          ? `LONG 서킷: 동결중 (${cL.recentSlCount}/${cL.limit} · ${cL.unlockInMin}분 남음)`
+          : `LONG 서킷: 정상 (${cL.recentSlCount}/${cL.limit})`;
+        longPill.className = cL.locked
+          ? 'px-2 py-0.5 rounded bg-binanceRed/20 border border-binanceRed/40 text-binanceRed font-bold'
+          : 'px-2 py-0.5 rounded bg-binanceCard border border-binanceBorder text-binanceGreen';
+      }
+      if (shortPill) {
+        shortPill.textContent = cS.locked
+          ? `SHORT 서킷: 동결중 (${cS.recentSlCount}/${cS.limit} · ${cS.unlockInMin}분 남음)`
+          : `SHORT 서킷: 정상 (${cS.recentSlCount}/${cS.limit})`;
+        shortPill.className = cS.locked
+          ? 'px-2 py-0.5 rounded bg-binanceRed/20 border border-binanceRed/40 text-binanceRed font-bold'
+          : 'px-2 py-0.5 rounded bg-binanceCard border border-binanceBorder text-binanceGreen';
+      }
+
+      const capPill = document.getElementById('clusterCapPill');
+      if (capPill) {
+        capPill.textContent = `동방향 최대 ${cfg.maxSameDirSlots || 2}슬롯 · 크립토 동방향 ${cfg.maxCryptoSameDirSlots || 1}슬롯 캡`;
+      }
+    }
+
+    async function setDefenseMode(mode) {
+      try {
+        const res = await fetch('/api/desk/defense-config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode })
+        });
+        const out = await res.json();
+        if (out.ok) {
+          if (out.defenseStatus) renderDefenseStatus(out.defenseStatus);
+          await fetchState();
+          showToast(`방어 모드가 [${out.defenseStatus?.modeMeta?.label || mode}]로 변경되었습니다.`, 'success');
+        }
+      } catch (e) {
+        showToast('방어 모드 변경 실패: ' + e.message, 'error');
       }
     }
 

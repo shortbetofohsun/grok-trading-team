@@ -20,6 +20,8 @@ process.on('unhandledRejection', (reason) => {
 });
 const {
   STOPHUNT_UNIVERSE,
+  DEFENSE_MODES,
+  normalizeDefenseMode,
   getStopHuntSessionInfo,
   fetchJson,
   callGeminiAI,
@@ -185,6 +187,14 @@ function getDefaultState() {
       maxEquityCapUsd: 0,
       maxSlippageBps: 100
     },
+    defense: {
+      mode: 'adaptive',
+      circuitBreakerEnabled: true,
+      circuitBreakerSlCount: 2,
+      circuitBreakerWindowMin: 240,
+      maxSameDirSlots: 2,
+      maxCryptoSameDirSlots: 1
+    },
     logs: [
       {
         id: 'log_init',
@@ -275,6 +285,16 @@ if (fs.existsSync(STATE_FILE)) {
           maxSlots: 3,
           maxEquityCapUsd: 0,
           maxSlippageBps: Number(loaded.liveBridge?.maxSlippageBps) > 0 ? Number(loaded.liveBridge.maxSlippageBps) : def.liveBridge.maxSlippageBps
+        },
+        defense: {
+          ...def.defense,
+          ...(loaded.defense || {}),
+          mode: normalizeDefenseMode(loaded.defense?.mode || def.defense.mode),
+          circuitBreakerEnabled: loaded.defense?.circuitBreakerEnabled !== undefined ? Boolean(loaded.defense.circuitBreakerEnabled) : def.defense.circuitBreakerEnabled,
+          circuitBreakerSlCount: Math.max(1, Number(loaded.defense?.circuitBreakerSlCount || def.defense.circuitBreakerSlCount)),
+          circuitBreakerWindowMin: Math.max(30, Number(loaded.defense?.circuitBreakerWindowMin || def.defense.circuitBreakerWindowMin)),
+          maxSameDirSlots: Math.max(1, Number(loaded.defense?.maxSameDirSlots || def.defense.maxSameDirSlots)),
+          maxCryptoSameDirSlots: Math.max(1, Number(loaded.defense?.maxCryptoSameDirSlots || def.defense.maxCryptoSameDirSlots))
         },
         logs: Array.isArray(loaded.logs) && loaded.logs.length ? loaded.logs : def.logs,
         optionChatHistory: Array.isArray(loaded.optionChatHistory) && loaded.optionChatHistory.length ? loaded.optionChatHistory : def.optionChatHistory
@@ -735,10 +755,110 @@ const STOPHUNT_PRIORITY = {
   BTC: 7
 };
 const MAX_STOPHUNT_SLOTS = 3;
+const CRYPTO_STOPHUNT_SET = new Set(['BTC', 'ETH', 'SOL', 'HYPE']);
 const enteringSymbols = new Set();
 
 function normalizeStopHuntTicker(sym) {
   return String(sym || '').toUpperCase().replace(/USDT$/, '').trim();
+}
+
+function getDefenseConfig() {
+  const def = {
+    mode: 'adaptive',
+    circuitBreakerEnabled: true,
+    circuitBreakerSlCount: 2,
+    circuitBreakerWindowMin: 240,
+    maxSameDirSlots: 2,
+    maxCryptoSameDirSlots: 1
+  };
+  const cur = state.defense || {};
+  return {
+    mode: normalizeDefenseMode(cur.mode || def.mode),
+    circuitBreakerEnabled: cur.circuitBreakerEnabled !== undefined ? Boolean(cur.circuitBreakerEnabled) : def.circuitBreakerEnabled,
+    circuitBreakerSlCount: Math.max(1, Number(cur.circuitBreakerSlCount || def.circuitBreakerSlCount)),
+    circuitBreakerWindowMin: Math.max(30, Number(cur.circuitBreakerWindowMin || def.circuitBreakerWindowMin)),
+    maxSameDirSlots: Math.max(1, Number(cur.maxSameDirSlots || def.maxSameDirSlots)),
+    maxCryptoSameDirSlots: Math.max(1, Number(cur.maxCryptoSameDirSlots || def.maxCryptoSameDirSlots))
+  };
+}
+
+function getDefenseRuntimeStatus(desk = state.desks?.memecoin, venuePositions = []) {
+  const cfg = getDefenseConfig();
+  const now = Date.now();
+  const windowMs = cfg.circuitBreakerWindowMin * 60 * 1000;
+  const closed = Array.isArray(desk?.closedPositions) ? desk.closedPositions : [];
+
+  const evalCircuit = (dir) => {
+    const recentSls = closed.filter((p) => {
+      if (String(p?.direction || '').toUpperCase() !== dir) return false;
+      if (Number(p?.pnlUsd || 0) >= 0) return false;
+      if (!p?.closedAt) return false;
+      const age = now - new Date(p.closedAt).getTime();
+      return age >= 0 && age < windowMs;
+    });
+    const locked = Boolean(cfg.circuitBreakerEnabled && recentSls.length >= cfg.circuitBreakerSlCount);
+    let unlockInMin = 0;
+    if (locked && recentSls.length > 0) {
+      const sorted = [...recentSls].sort((a, b) => new Date(b.closedAt).getTime() - new Date(a.closedAt).getTime());
+      const oldestRelevant = sorted[cfg.circuitBreakerSlCount - 1] || sorted[sorted.length - 1];
+      const remMs = windowMs - (now - new Date(oldestRelevant.closedAt).getTime());
+      unlockInMin = Math.max(1, Math.ceil(remMs / 60000));
+    }
+    return {
+      locked,
+      recentSlCount: recentSls.length,
+      limit: cfg.circuitBreakerSlCount,
+      unlockInMin
+    };
+  };
+
+  // 현재 열린 포지션의 방향별/크립토별 집계 (장부 + 실거래소 합집합 중복제거)
+  const dirBySymbol = new Map();
+  for (const p of (desk?.openPositions || [])) {
+    const sym = normalizeStopHuntTicker(p?.symbol);
+    const dir = String(p?.direction || '').toUpperCase();
+    if (sym && (dir === 'LONG' || dir === 'SHORT')) dirBySymbol.set(sym, dir);
+  }
+  for (const vp of (Array.isArray(venuePositions) ? venuePositions : [])) {
+    const qty = Number(vp?.qty || 0);
+    if (Math.abs(qty) <= 0) continue;
+    const sym = normalizeStopHuntTicker(vp?.symbol);
+    const dir = String(vp?.side || (qty > 0 ? 'LONG' : 'SHORT')).toUpperCase();
+    if (sym && !dirBySymbol.has(sym) && (dir === 'LONG' || dir === 'SHORT')) {
+      dirBySymbol.set(sym, dir);
+    }
+  }
+
+  let longCount = 0;
+  let shortCount = 0;
+  let cryptoLongCount = 0;
+  let cryptoShortCount = 0;
+  for (const [sym, dir] of dirBySymbol.entries()) {
+    const isCrypto = CRYPTO_STOPHUNT_SET.has(sym);
+    if (dir === 'LONG') {
+      longCount += 1;
+      if (isCrypto) cryptoLongCount += 1;
+    } else if (dir === 'SHORT') {
+      shortCount += 1;
+      if (isCrypto) cryptoShortCount += 1;
+    }
+  }
+
+  return {
+    config: cfg,
+    modeMeta: DEFENSE_MODES[cfg.mode] || DEFENSE_MODES.adaptive,
+    modes: DEFENSE_MODES,
+    circuit: {
+      LONG: evalCircuit('LONG'),
+      SHORT: evalCircuit('SHORT')
+    },
+    openCounts: {
+      LONG: longCount,
+      SHORT: shortCount,
+      cryptoLONG: cryptoLongCount,
+      cryptoSHORT: cryptoShortCount
+    }
+  };
 }
 
 let scanRunning = false;
@@ -750,8 +870,10 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
     const desk = state.desks.memecoin;
     desk.stats.scans += 1;
 
-    const scanOut = await runScanAgent(state.config, 'READY');
-    const vetOut = await runVetAgent(scanOut.candidates, state.config);
+    const defenseCfg = getDefenseConfig();
+    const scanConfig = { ...state.config, defenseMode: defenseCfg.mode };
+    const scanOut = await runScanAgent(scanConfig, 'READY');
+    const vetOut = await runVetAgent(scanOut.candidates, scanConfig);
 
     desk.lastScanCandidates = scanOut.candidates;
     desk.lastVetResults = vetOut.results;
@@ -763,7 +885,8 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
       ? `주말 휴장 가드 작동 중 (${scanOut.sessionInfo.nyTimeStr})`
       : `${scanOut.sessionInfo?.sessionLabel || '평일 감시'} (${scanOut.sessionInfo?.nyTimeStr || ''})`;
 
-    addLog('SCAN', `[${triggerSource}] 7대 선물 스캔 완료 — 타점 통과 ${vetOut.passedCount}건 / 대기 ${vetOut.rejectedCount}건 | ${sessionStr}`);
+    const modeMeta = DEFENSE_MODES[defenseCfg.mode] || DEFENSE_MODES.adaptive;
+    addLog('SCAN', `[${triggerSource}] 7대 선물 스캔 완료 — 타점 통과 ${vetOut.passedCount}건 / 대기 ${vetOut.rejectedCount}건 | 방어:${modeMeta.shortLabel} | ${sessionStr}`);
 
     const maxSlots = Math.max(1, Number(state.liveBridge?.maxSlots || MAX_STOPHUNT_SLOTS));
     const prioritizedPassed = [...vetOut.passed].sort((a, b) => {
@@ -793,7 +916,28 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
         addLog('SCAN', `[3분할 슬롯 상한] 이미 ${Math.max(desk.openPositions.length, venuePositions.length)}/${maxSlots}개 포지션 운용 중 — $${c.symbol} 진입 대기`);
         break;
       }
-      // 동일 종목 직전 청산이 손절(SL)인 경우 60분간 재진입 쿨다운 (원웨이 장세 연속 손절 루프 차단)
+      // 3) 방어 Layer 2: 방향성 서킷브레이커 (최근 4시간 동방향 2연손절 시 해당 방향만 동결)
+      const defStatus = getDefenseRuntimeStatus(desk, venuePositions);
+      const dirCircuit = defStatus.circuit[c.direction];
+      if (defenseCfg.mode !== 'off' && dirCircuit?.locked) {
+        addLog('SCAN', `[방향성 서킷브레이커 차단] 최근 ${defenseCfg.circuitBreakerWindowMin / 60}시간 내 ${c.direction} ${dirCircuit.recentSlCount}회 손절 발생 — $${c.symbol} ${c.direction} 진입 동결 (약 ${dirCircuit.unlockInMin}분 후 해제)`);
+        continue;
+      }
+      // 4) 방어 Layer 3: 동일 방향 몰빵 캡(최대 2슬롯) & 크립토 동방향 클러스터 캡(최대 1슬롯)
+      if (defenseCfg.mode !== 'off') {
+        const curSameDir = Number(defStatus.openCounts[c.direction] || 0);
+        if (curSameDir >= defenseCfg.maxSameDirSlots) {
+          addLog('SCAN', `[동일방향 몰빵 캡] 이미 ${c.direction} ${curSameDir}/${defenseCfg.maxSameDirSlots}슬롯 보유 중 — $${c.symbol} ${c.direction} 진입 스킵`);
+          continue;
+        }
+        const isCryptoCand = Boolean(c.isCrypto || CRYPTO_STOPHUNT_SET.has(cNorm));
+        const curCryptoSameDir = Number(defStatus.openCounts[`crypto${c.direction}`] || 0);
+        if (isCryptoCand && curCryptoSameDir >= defenseCfg.maxCryptoSameDirSlots) {
+          addLog('SCAN', `[크립토 동방향 클러스터 캡] 크립토 ${c.direction} 이미 ${curCryptoSameDir}/${defenseCfg.maxCryptoSameDirSlots}슬롯 보유 중 — $${c.symbol} ${c.direction} 동시 몰빵 차단`);
+          continue;
+        }
+      }
+      // 5) 동일 종목 직전 청산이 손절(SL)인 경우 60분간 재진입 쿨다운 (원웨이 장세 연속 손절 루프 차단)
       const recentSlForSymbol = (desk.closedPositions || []).find(
         p => p.symbol === c.symbol && Number(p.pnlUsd) < 0 && p.closedAt && (Date.now() - new Date(p.closedAt).getTime() < 60 * 60 * 1000)
       );
@@ -801,7 +945,8 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
         console.log(`[StopHunt Cooldown] ${c.symbol} 직전 손절 후 60분 쿨다운 중 — 재진입 스킵`);
         continue;
       }
-      const capPct = 1 / 3; // 진짜 3분할 (계좌 정확히 1/3 균등 배분)
+      const sizeMult = Math.max(0.2, Math.min(1.0, Number(c.htfRegime?.sizeMultiplier ?? 1.0)));
+      const capPct = 1 / 3; // 계좌 1/3 기본 슬롯 × HTF 변동성적응 비중 계수(runSizeAgent 내부 반영)
       const sizeRes = runSizeAgent(passedItem, desk.portfolio, state.config, capPct);
 
       if (sizeRes.dollars > 0) {
@@ -821,9 +966,10 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
                   throw new Error(`안전잠금 차단: 연결 지갑(${edgeBridgeRuntime.connectedAddress}) != 허용 지갑(${cfg.allowedAddress})`);
                 }
                 const liveBal = Number(edgeBridgeRuntime.lastBalanceUsd || 0);
-                const liveSlotMargin = liveBal > 0
-                  ? Math.max(5, Number(((liveBal * 0.96) / maxSlots).toFixed(2)))
+                const baseLiveSlot = liveBal > 0
+                  ? ((liveBal * 0.96) / maxSlots)
                   : Number(cfg.orderMarginUsd || sizeRes.dollars || 33);
+                const liveSlotMargin = Math.max(5, Number((baseLiveSlot * sizeMult).toFixed(2)));
                 // 일시 하트비트 지연이 있더라도 즉시 에러를 내지 않고 25초간 다음 Edge 하트비트 수신까지 대기 체결
                 const ack = await dispatchEdgeSignalAndWait(
                   {
@@ -832,6 +978,7 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
                     direction: c.direction,
                     leverage: 30,
                     marginUsd: liveSlotMargin,
+                    sizeMultiplier: sizeMult,
                     entryPriceUsd: Number(c.priceUsd || 0),
                     takeProfitUsd: Number(c.tpCapPriceUsd || c.tp2PriceUsd || 0),
                     stopLossUsd: Number(c.stopPriceUsd || 0),
@@ -843,7 +990,9 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
                 if (!ack?.ok) throw new Error(ack?.error || 'Edge 브리지 주문 실패');
                 liveExec = ack.result;
               } else if (isLiveTradingActive()) {
-                liveExec = await executeLiveStopHuntEntry(c);
+                const baseDirectMargin = Number(getPublicLiveStatus()?.orderMarginUsd || state.liveBridge?.orderMarginUsd || 30);
+                const scaledDirectMargin = Math.max(5, Number((baseDirectMargin * sizeMult).toFixed(2)));
+                liveExec = await executeLiveStopHuntEntry(c, scaledDirectMargin);
               } else {
                 throw new Error('Edge omni.variational.io 탭 연결이 감지되지 않아 실전 진입을 보류했습니다.');
               }
@@ -853,7 +1002,7 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
               continue;
             }
           }
-          const effSizeRes = liveExec ? { ...sizeRes, dollars: liveExec.marginUsd } : sizeRes;
+          const effSizeRes = liveExec ? { ...sizeRes, dollars: liveExec.marginUsd, sizeMultiplier: sizeMult } : sizeRes;
           const fillRes = runFillsAgent(c, effSizeRes);
           if (fillRes.status === 'FILLED_PAPER') {
             if (liveExec) {
@@ -900,19 +1049,24 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
               ? (isShort ? `실전 매도 (SHORT ${levUsed}x)` : `실전 매수 (LONG ${levUsed}x)`)
               : (isShort ? `모의 매도 (SHORT ${levUsed}x)` : `모의 매수 (LONG ${levUsed}x)`);
             const rfqLine = fillRes.isLiveOrder && fillRes.rfqId ? `\n• <b>Variational RFQ ID:</b> ${fillRes.rfqId}` : '';
+            const multPct = Math.round(sizeMult * 100);
+            const htfSc = Number(c.htfRegime?.score || 0);
+            const htfScTxt = `${htfSc > 0 ? '+' : ''}${htfSc}`;
+            const defenseLine = `• <b>추세 방어 (${modeMeta.shortLabel}):</b> ${c.htfRegime?.regimeName || '박스/중립'}(${htfScTxt}) → 증거금 <b>${multPct}%</b> 적용`;
             const fillHtml = [
               `<b>${modeTag}[Variational ${levUsed}x 스탑헌팅 포착 — $${fillRes.symbol} ${actionKo} 진입]</b>`,
               ``,
               `• <b>종목:</b> $${fillRes.symbol} (${fillRes.name})`,
               `• <b>확정 스탑헌팅 구간:</b> ±${fillRes.minHuntPct}% ~ ±${fillRes.maxHuntPct}% (현재 90분 ${fillRes.huntMovePct >= 0 ? '+' : ''}${fillRes.huntMovePct}% + 꼬리 ${fillRes.wickReversalPct}%)`,
+              defenseLine,
               `• <b>백테스트 검증:</b> 60일 승률 ${fillRes.btWinRate || 64.7}% (${fillRes.btPnl10x || '+47.3%'})`,
-              `• <b>진입 가격(호가):</b> $${fillRes.entryPriceUsd} (3분할 증거금 $${fillRes.dollars} × ${levUsed}배 = $${Number(fillRes.notionalUsd).toFixed(2)} · 손익비 1:${fillRes.rrRatio})${rfqLine}`,
+              `• <b>진입 가격(호가):</b> $${fillRes.entryPriceUsd} (증거금 $${fillRes.dollars}[${multPct}%] × ${levUsed}배 = $${Number(fillRes.notionalUsd).toFixed(2)} · 손익비 1:${fillRes.rrRatio})${rfqLine}`,
               `• <b>익절 목표가:</b> 1차(TP1) $${fillRes.tp1PriceUsd} / 2차(TP2) $${fillRes.tp2PriceUsd}`,
               `• <b>손절 방어선(SL):</b> $${fillRes.stopPriceUsd}`,
               perf.footerHtml
             ].join('\n');
 
-            addLog('ENTRY', `${modeTag}[스탑헌팅 진입] $${fillRes.symbol} ${actionKo} @ $${fillRes.entryPriceUsd} (증거금 $${fillRes.dollars}×${levUsed}x · 변동 ${fillRes.huntMovePct >= 0 ? '+' : ''}${fillRes.huntMovePct}%) | TP2 $${fillRes.tp2PriceUsd} / SL $${fillRes.stopPriceUsd} | ${perf.footerPlain}`);
+            addLog('ENTRY', `${modeTag}[스탑헌팅 진입 · ${modeMeta.shortLabel} ${multPct}%] $${fillRes.symbol} ${actionKo} @ $${fillRes.entryPriceUsd} (증거금 $${fillRes.dollars}×${levUsed}x · HTF ${htfScTxt} · 변동 ${fillRes.huntMovePct >= 0 ? '+' : ''}${fillRes.huntMovePct}%) | TP2 $${fillRes.tp2PriceUsd} / SL $${fillRes.stopPriceUsd} | ${perf.footerPlain}`);
             const tgOut = await sendTelegramNotification(fillHtml, true);
             recordStopHuntTelegramLog(fillRes.symbol, actionKo, fillRes.entryPriceUsd, fillRes.tp2PriceUsd, isShort ? 'lte' : 'gte', tgOut.ok);
           }
@@ -1810,8 +1964,36 @@ const server = http.createServer(async (req, res) => {
       stopHuntUniverse: STOPHUNT_UNIVERSE,
       stopHuntPerformance,
       sessionInfo: getStopHuntSessionInfo(),
+      defenseStatus: getDefenseRuntimeStatus(state.desks.memecoin, edgeBridgeRuntime.positions),
       githubDeviceSession,
       liveStatus: getUnifiedLiveStatus()
+    });
+  }
+
+  // 1-1) 상승장·하락장 방어 모드 및 서킷브레이커 설정 변경
+  if (pathname === '/api/desk/defense-config' && req.method === 'POST') {
+    const body = await parseBody(req);
+    const cur = getDefenseConfig();
+    const next = {
+      ...cur,
+      mode: body?.mode !== undefined ? normalizeDefenseMode(body.mode) : cur.mode,
+      circuitBreakerEnabled: body?.circuitBreakerEnabled !== undefined ? Boolean(body.circuitBreakerEnabled) : cur.circuitBreakerEnabled,
+      maxSameDirSlots: Number(body?.maxSameDirSlots) >= 1 ? Math.min(3, Math.round(Number(body.maxSameDirSlots))) : cur.maxSameDirSlots,
+      maxCryptoSameDirSlots: Number(body?.maxCryptoSameDirSlots) >= 1 ? Math.min(3, Math.round(Number(body.maxCryptoSameDirSlots))) : cur.maxCryptoSameDirSlots
+    };
+    state.defense = next;
+    // 최근 스캔 후보가 있으면 새 방어 모드로 즉시 재평가해 UI에 반영
+    const desk = state.desks?.memecoin;
+    if (desk && Array.isArray(desk.lastScanCandidates) && desk.lastScanCandidates.length > 0) {
+      const reVet = await runVetAgent(desk.lastScanCandidates, { ...state.config, defenseMode: next.mode });
+      desk.lastVetResults = reVet.results;
+    }
+    saveState();
+    const meta = DEFENSE_MODES[next.mode] || DEFENSE_MODES.adaptive;
+    addLog('INFO', `[추세 방어 모드 변경] ${meta.label} · 서킷브레이커 ${next.circuitBreakerEnabled ? 'ON' : 'OFF'} · 동방향 최대 ${next.maxSameDirSlots}슬롯(크립토 ${next.maxCryptoSameDirSlots}슬롯)`);
+    return sendJson(res, 200, {
+      ok: true,
+      defenseStatus: getDefenseRuntimeStatus(desk, edgeBridgeRuntime.positions)
     });
   }
 

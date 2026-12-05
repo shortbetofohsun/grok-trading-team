@@ -186,6 +186,213 @@ const VARIATIONAL_API_BASE = 'https://omni-client-api.prod.ap-northeast-1.variat
 let cachedVariationalMap = new Map();
 let cachedVariationalAt = 0;
 
+// ============================================================================
+// [상승장·하락장 3중 방어 엔진: HTF(1H+1D) 추세 레짐 분석 & 변동성적응 비중 차등]
+//  - adaptive (기본값 · 변동성적응): ±3 극단 원웨이만 차단, ±2는 35%, ±1은 65%, 순추세/박스 100%
+//  - balanced (밸런스): ±2~3 강한 원웨이 차단, ±1은 50% 반비중, 순추세/박스 100%
+//  - strict   (엄격): ±1 이상 역추세 전면 차단 (순추세·박스장만 진입)
+//  - off      (해제): 추세 방어 미적용 (100% 진입)
+// ============================================================================
+const DEFENSE_MODES = {
+  adaptive: {
+    id: 'adaptive',
+    label: '변동성적응 (기본)',
+    shortLabel: '변동성적응',
+    description: '±3 극단 원웨이 차단 · ±2 35% · ±1 65% · 순추세/박스 100% (변동성장 수익 보존)'
+  },
+  balanced: {
+    id: 'balanced',
+    label: '밸런스',
+    shortLabel: '밸런스',
+    description: '±2~3 강한 원웨이 차단 · ±1 50% 반비중 · 순추세/박스 100%'
+  },
+  strict: {
+    id: 'strict',
+    label: '엄격 방어',
+    shortLabel: '엄격',
+    description: '±1 이상 역추세 전면 차단 · 순추세/박스장만 100% 진입'
+  },
+  off: {
+    id: 'off',
+    label: '방어 OFF',
+    shortLabel: 'OFF',
+    description: 'HTF 추세 필터 미적용 (기존 100% 양방향 진입)'
+  }
+};
+
+function normalizeDefenseMode(mode) {
+  const m = String(mode || 'adaptive').toLowerCase().trim();
+  return DEFENSE_MODES[m] ? m : 'adaptive';
+}
+
+function evaluateDefenseMultiplier(htfScore, direction, mode = 'adaptive') {
+  const normMode = normalizeDefenseMode(mode);
+  const score = Number(htfScore || 0);
+  const isLong = String(direction || 'LONG').toUpperCase() === 'LONG';
+  // counterSeverity: 0 (순추세/중립), 1 (약한 역추세), 2 (강한 역추세), 3 (극단 원웨이 역추세)
+  const counterSeverity = isLong ? Math.max(0, -score) : Math.max(0, score);
+  const isAligned = (isLong && score > 0) || (!isLong && score < 0);
+
+  if (normMode === 'off') {
+    return { mode: normMode, counterSeverity, isAligned, sizeMultiplier: 1.0, blocked: false };
+  }
+  if (normMode === 'strict') {
+    const blocked = counterSeverity >= 1;
+    return { mode: normMode, counterSeverity, isAligned, sizeMultiplier: blocked ? 0 : 1.0, blocked };
+  }
+  if (normMode === 'balanced') {
+    if (counterSeverity >= 2) return { mode: normMode, counterSeverity, isAligned, sizeMultiplier: 0, blocked: true };
+    if (counterSeverity === 1) return { mode: normMode, counterSeverity, isAligned, sizeMultiplier: 0.5, blocked: false };
+    return { mode: normMode, counterSeverity, isAligned, sizeMultiplier: 1.0, blocked: false };
+  }
+  // adaptive (기본값 · 변동성적응)
+  if (counterSeverity >= 3) return { mode: normMode, counterSeverity, isAligned, sizeMultiplier: 0, blocked: true };
+  if (counterSeverity === 2) return { mode: normMode, counterSeverity, isAligned, sizeMultiplier: 0.35, blocked: false };
+  if (counterSeverity === 1) return { mode: normMode, counterSeverity, isAligned, sizeMultiplier: 0.65, blocked: false };
+  return { mode: normMode, counterSeverity, isAligned, sizeMultiplier: 1.0, blocked: false };
+}
+
+function computeEmaSeries(values, period) {
+  if (!Array.isArray(values) || !values.length) return [];
+  const k = 2 / (period + 1);
+  const out = [values[0]];
+  for (let i = 1; i < values.length; i++) {
+    out.push(values[i] * k + out[i - 1] * (1 - k));
+  }
+  return out;
+}
+
+const htfCandleCache = new Map();
+const HTF_CACHE_TTL_MS = 3 * 60 * 1000; // 3분 캐싱 (1분 킬존 스캔 시 API 부하 방지)
+
+async function fetchHtfClosesForSymbol(item, interval = '1h') {
+  const isDaily = interval === '1d';
+  const now = Date.now();
+  const days = isDaily ? 100 : 14;
+
+  // 1) Hyperliquid (크립토)
+  if (item.hlCoin) {
+    const hlRes = await fetchJson('https://api.hyperliquid.xyz/info', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'candleSnapshot',
+        req: { coin: item.hlCoin, interval: isDaily ? '1d' : '1h', startTime: now - days * 86400 * 1000, endTime: now }
+      })
+    }, 4500);
+    if (hlRes.ok && Array.isArray(hlRes.data) && hlRes.data.length >= (isDaily ? 22 : 55)) {
+      const closes = hlRes.data.map(k => Number(k.c)).filter(v => Number.isFinite(v) && v > 0);
+      if (closes.length >= (isDaily ? 22 : 55)) return { ok: true, source: 'Hyperliquid', closes };
+    }
+  }
+
+  // 2) Binance Vision 폴백 (크립토)
+  if (item.pair) {
+    const bvRes = await fetchJson(
+      `https://data-api.binance.vision/api/v3/klines?symbol=${item.pair}&interval=${isDaily ? '1d' : '1h'}&limit=${isDaily ? 80 : 120}`,
+      {},
+      4500
+    );
+    if (bvRes.ok && Array.isArray(bvRes.data) && bvRes.data.length >= (isDaily ? 22 : 55)) {
+      const closes = bvRes.data.map(k => Number(k[4])).filter(v => Number.isFinite(v) && v > 0);
+      if (closes.length >= (isDaily ? 22 : 55)) return { ok: true, source: 'Binance', closes };
+    }
+  }
+
+  // 3) Yahoo Finance (RWA/ETF 및 크립토 폴백)
+  if (item.yahoo) {
+    const yInt = isDaily ? '1d' : '60m';
+    const yRange = isDaily ? '6mo' : '1mo';
+    const prePost = isDaily ? 'false' : 'true';
+    const yUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(item.yahoo)}?interval=${yInt}&range=${yRange}&includePrePost=${prePost}`;
+    const yRes = await fetchJson(yUrl, {}, 5500);
+    const quoteCloses = yRes.data?.chart?.result?.[0]?.indicators?.quote?.[0]?.close;
+    if (Array.isArray(quoteCloses)) {
+      const closes = quoteCloses.map(Number).filter(v => Number.isFinite(v) && v > 0);
+      if (closes.length >= (isDaily ? 22 : 55)) return { ok: true, source: 'Yahoo', closes };
+    }
+  }
+
+  return { ok: false, source: 'unavailable', closes: [] };
+}
+
+async function fetchHtfTrendRegime(item, liveMarkPrice = 0) {
+  const key = item.symbol;
+  const now = Date.now();
+  let cached = htfCandleCache.get(key);
+  if (!cached || (now - cached.updatedAt > HTF_CACHE_TTL_MS)) {
+    const [h1Res, d1Res] = await Promise.all([
+      fetchHtfClosesForSymbol(item, '1h'),
+      fetchHtfClosesForSymbol(item, '1d')
+    ]);
+    if (h1Res.ok && d1Res.ok) {
+      cached = { updatedAt: now, h1Closes: h1Res.closes, d1Closes: d1Res.closes };
+      htfCandleCache.set(key, cached);
+    } else if (!cached) {
+      return {
+        ok: false,
+        score: 0,
+        ema1hDir: 'FLAT',
+        slope1hPct: 0,
+        chg4hPct: 0,
+        dVsE20Pct: 0,
+        regimeName: '중립 (HTF 대기)'
+      };
+    }
+  }
+
+  const h1 = [...cached.h1Closes];
+  const d1 = [...cached.d1Closes];
+  if (liveMarkPrice > 0 && h1.length) {
+    const ratio = liveMarkPrice / h1[h1.length - 1];
+    if (ratio >= 0.85 && ratio <= 1.15) {
+      h1[h1.length - 1] = liveMarkPrice;
+    }
+  }
+
+  const e20_1h = computeEmaSeries(h1, 20);
+  const e50_1h = computeEmaSeries(h1, 50);
+  const last1h = h1[h1.length - 1];
+  const cur20 = e20_1h[e20_1h.length - 1];
+  const cur50 = e50_1h[e50_1h.length - 1];
+  const prev20 = e20_1h[Math.max(0, e20_1h.length - 5)];
+  const prev4hClose = h1[Math.max(0, h1.length - 5)];
+  const slope1hPct = prev20 > 0 ? Number((((cur20 - prev20) / prev20) * 100).toFixed(2)) : 0;
+  const chg4hPct = prev4hClose > 0 ? Number((((last1h - prev4hClose) / prev4hClose) * 100).toFixed(2)) : 0;
+
+  const e20_1d = computeEmaSeries(d1, 20);
+  const dE20 = e20_1d[e20_1d.length - 1];
+  const dVsE20Pct = dE20 > 0 ? Number((((last1h - dE20) / dE20) * 100).toFixed(2)) : 0;
+
+  let score = 0;
+  if (cur20 > cur50 && last1h > cur20) score += 1;
+  else if (cur20 < cur50 && last1h < cur20) score -= 1;
+
+  if (dVsE20Pct > 1.5) score += 1;
+  else if (dVsE20Pct < -1.5) score -= 1;
+
+  if (slope1hPct > 0.2 && chg4hPct > 0.8) score += 1;
+  else if (slope1hPct < -0.2 && chg4hPct < -0.8) score -= 1;
+
+  let regimeName = '박스/중립';
+  if (score >= 3) regimeName = '극단 상승 원웨이';
+  else if (score === 2) regimeName = '강한 상승장';
+  else if (score === 1) regimeName = '완만 상승장';
+  else if (score === -1) regimeName = '완만 하락장';
+  else if (score === -2) regimeName = '강한 하락장';
+  else if (score <= -3) regimeName = '극단 하락 원웨이';
+
+  return {
+    ok: true,
+    score,
+    ema1hDir: cur20 > cur50 ? 'UP' : (cur20 < cur50 ? 'DN' : 'FLAT'),
+    slope1hPct,
+    chg4hPct,
+    dVsE20Pct,
+    regimeName
+  };
+}
+
 /**
  * Variational Omni DEX 공식 Public Read-Only API 호출 (API Key 불필요)
  * 문서: https://docs.variational.io/technical-documentation/api
@@ -440,7 +647,7 @@ function formatPricePrecise(val) {
   return Number(n.toFixed(5));
 }
 
-function analyzeStopHuntCandidate(item, candles, sourceName, sessionInfo, varInfo = null) {
+function analyzeStopHuntCandidate(item, candles, sourceName, sessionInfo, varInfo = null, htfInfo = null, defenseMode = 'adaptive') {
   const n = candles.length;
   const lastCandle = candles[n - 1];
   const markPrice = varInfo?.markPrice || lastCandle.close;
@@ -611,6 +818,23 @@ function analyzeStopHuntCandidate(item, candles, sourceName, sessionInfo, varInf
     (bandTouch ? 10 : 0)
   ).toFixed(1));
 
+  const htfScore = Number(htfInfo?.score || 0);
+  const defEval = evaluateDefenseMultiplier(htfScore, direction, defenseMode);
+  const htfRegime = {
+    ok: Boolean(htfInfo?.ok),
+    score: htfScore,
+    regimeName: htfInfo?.regimeName || '박스/중립',
+    ema1hDir: htfInfo?.ema1hDir || 'FLAT',
+    slope1hPct: htfInfo?.slope1hPct ?? 0,
+    chg4hPct: htfInfo?.chg4hPct ?? 0,
+    dVsE20Pct: htfInfo?.dVsE20Pct ?? 0,
+    mode: defEval.mode,
+    counterSeverity: defEval.counterSeverity,
+    isAligned: defEval.isAligned,
+    sizeMultiplier: defEval.sizeMultiplier,
+    blocked: defEval.blocked
+  };
+
   return {
     symbol: item.symbol,
     name: item.name,
@@ -622,8 +846,10 @@ function analyzeStopHuntCandidate(item, candles, sourceName, sessionInfo, varInf
     isNyPreOpenKillzone: sessionInfo.isNyPreOpenKillzone,
     isNyOpenBellTransition: Boolean(sessionInfo.isNyOpenBellTransition),
     isRwaEtf: Boolean(item.yahoo && !item.hlCoin),
+    isCrypto: Boolean(item.hlCoin),
     isKoreaOpenKillzone: Boolean(sessionInfo.isKoreaOpenKillzone),
     isKoreaSessionActive,
+    htfRegime,
     priceUsd: formatPricePrecise(execPrice),
     markPriceUsd: formatPricePrecise(markPrice),
     bidPriceUsd: formatPricePrecise(varInfo?.bidPrice || markPrice),
@@ -685,22 +911,27 @@ function analyzeStopHuntCandidate(item, candles, sourceName, sessionInfo, varInf
 async function runScanAgent(config, wmStatus = 'READY') {
   const sessionInfo = getStopHuntSessionInfo();
   const varMap = await fetchVariationalMarketMap();
+  const defenseMode = normalizeDefenseMode(config?.defenseMode || 'adaptive');
   const qualified = [];
   const skippedByScan = [];
 
   const fetchedList = await Promise.all(
     STOPHUNT_UNIVERSE.map(async (item) => {
-      const res = await fetchStopHuntCandles(item, varMap);
-      return { item, res };
+      const varInfo = varMap.get(item.varTicker) || null;
+      const [res, htfInfo] = await Promise.all([
+        fetchStopHuntCandles(item, varMap),
+        fetchHtfTrendRegime(item, varInfo?.markPrice || 0)
+      ]);
+      return { item, res, htfInfo };
     })
   );
 
-  for (const { item, res } of fetchedList) {
+  for (const { item, res, htfInfo } of fetchedList) {
     if (!res.ok || !res.candles.length) {
       skippedByScan.push({ symbol: item.symbol, contract: item.symbol, reason: '캔들 API 응답 지연' });
       continue;
     }
-    const cand = analyzeStopHuntCandidate(item, res.candles, res.source, sessionInfo, res.varInfo);
+    const cand = analyzeStopHuntCandidate(item, res.candles, res.source, sessionInfo, res.varInfo, htfInfo, defenseMode);
     qualified.push(cand);
   }
 
@@ -880,13 +1111,59 @@ async function runVetAgent(candidates, config) {
       continue;
     }
 
+    // 규칙 7: 상승장·하락장 대칭 HTF 추세 레짐 방어 (기본값: 변동성적응 — ±3 극단 원웨이 차단, ±2 35%, ±1 65%)
+    const activeDefenseMode = normalizeDefenseMode(config?.defenseMode || cand.htfRegime?.mode || 'adaptive');
+    const htfScore = Number(cand.htfRegime?.score ?? 0);
+    const defEval = evaluateDefenseMultiplier(htfScore, cand.direction, activeDefenseMode);
+    if (cand.htfRegime) {
+      cand.htfRegime = {
+        ...cand.htfRegime,
+        mode: defEval.mode,
+        counterSeverity: defEval.counterSeverity,
+        isAligned: defEval.isAligned,
+        sizeMultiplier: defEval.sizeMultiplier,
+        blocked: defEval.blocked
+      };
+    } else {
+      cand.htfRegime = {
+        ok: false,
+        score: htfScore,
+        regimeName: '박스/중립',
+        mode: defEval.mode,
+        counterSeverity: defEval.counterSeverity,
+        isAligned: defEval.isAligned,
+        sizeMultiplier: defEval.sizeMultiplier,
+        blocked: defEval.blocked
+      };
+    }
+
+    if (defEval.blocked || defEval.sizeMultiplier <= 0) {
+      const modeMeta = DEFENSE_MODES[defEval.mode] || DEFENSE_MODES.adaptive;
+      const sideLabel = cand.direction === 'LONG' ? '하락장 역추세 LONG' : '상승장 역추세 SHORT';
+      const scStr = htfScore > 0 ? `+${htfScore}` : `${htfScore}`;
+      vetResults.push({
+        symbol: cand.symbol,
+        contract: cand.contract,
+        decision: 'REJECT',
+        failedRule: 7,
+        reason: `규칙 7 차단 (${modeMeta.shortLabel} 방어 · ${sideLabel}): HTF 레짐 ${cand.htfRegime.regimeName}(${scStr} · 1H ${cand.htfRegime.ema1hDir || '-'} · 1D EMA20 대비 ${cand.htfRegime.dVsE20Pct ?? 0}%) 구간에서 역추세 진입 차단`,
+        candidate: cand
+      });
+      continue;
+    }
+
+    const sizeMultPct = Math.round(defEval.sizeMultiplier * 100);
+    const regimeTag = sizeMultPct < 100
+      ? ` [${DEFENSE_MODES[defEval.mode]?.shortLabel || '방어'} ${sizeMultPct}% 비중 · HTF ${htfScore > 0 ? '+' : ''}${htfScore}]`
+      : (defEval.isAligned ? ` [순추세 100% · HTF ${htfScore > 0 ? '+' : ''}${htfScore}]` : ` [박스/중립 100%]`);
+
     const decision = 'PASS';
     vetResults.push({
       symbol: cand.symbol,
       contract: cand.contract,
       decision,
       failedRule: null,
-      reason: `[Variational 스탑헌팅 포착 -> ${dirLabel}] 90분 ${moveSign}(±${cand.minHuntPct}%~±${cand.maxHuntPct}%) + %B ${cand.bbCurrentPctB}% 복귀 + 꼬리 ${cand.wickReversalPct}%(되돌림 ${((cand.retracedRatio || 0) * 100).toFixed(0)}%) | 진입 $${cand.priceUsd} -> TP1 $${cand.tp1PriceUsd}(1:${cand.tp1RrRatio}) / TP2 $${cand.tp2PriceUsd}(1:${cand.rrRatio}) / SL $${cand.stopPriceUsd}`,
+      reason: `[Variational 스탑헌팅 포착 -> ${dirLabel}]${regimeTag} 90분 ${moveSign}(±${cand.minHuntPct}%~±${cand.maxHuntPct}%) + %B ${cand.bbCurrentPctB}% 복귀 + 꼬리 ${cand.wickReversalPct}%(되돌림 ${((cand.retracedRatio || 0) * 100).toFixed(0)}%) | 진입 $${cand.priceUsd} -> TP1 $${cand.tp1PriceUsd}(1:${cand.tp1RrRatio}) / TP2 $${cand.tp2PriceUsd}(1:${cand.rrRatio}) / SL $${cand.stopPriceUsd}`,
       candidate: cand
     });
   }
@@ -907,9 +1184,21 @@ async function runVetAgent(candidates, config) {
 }
 
 function runSizeAgent(item, portfolio, config, customCapPct = null) {
-  const slotShare = Number(customCapPct || (1 / 3));
-  const minOrderUsd = Number(config.minOrderUsd || 10);
+  const rawMult = Number(item?.candidate?.htfRegime?.sizeMultiplier ?? item?.sizeMultiplier ?? 1.0);
+  const sizeMultiplier = Number.isFinite(rawMult) ? Math.max(0, Math.min(1.0, rawMult)) : 1.0;
+  const slotShare = Number(customCapPct || (1 / 3)) * sizeMultiplier;
+  const baseMinOrderUsd = Number(config.minOrderUsd || 10);
+  const minOrderUsd = sizeMultiplier < 1 ? Math.min(baseMinOrderUsd, 10) : baseMinOrderUsd;
   const slippageBudgetPct = Number(config.slippageBudgetPct || 0.02);
+
+  if (sizeMultiplier <= 0) {
+    return {
+      bot: 'SIZE',
+      dollars: 0,
+      sizeMultiplier: 0,
+      reason: `HTF 추세 방어 로직 차단(비중 0%) -> $0 반환`
+    };
+  }
 
   const unencumberedCash = Number(portfolio.cashUsd || 0);
   const totalEquity = Number(portfolio.totalEquityUsd || unencumberedCash);
@@ -918,13 +1207,14 @@ function runSizeAgent(item, portfolio, config, customCapPct = null) {
     return {
       bot: 'SIZE',
       dollars: 0,
+      sizeMultiplier,
       reason: `묶이지 않은 현금($${unencumberedCash.toFixed(2)})이 최소 주문 금액($${minOrderUsd}) 미만임 -> $0 반환`
     };
   }
 
-  // 계좌 전체 자산의 정확히 1/3(33.33%) 균등 3분할 배분 (마지막 3번째 슬롯은 잔여 가용 현금 반영)
-  const targetSlotUsd = totalEquity * (1 / 3);
-  const effectiveSlotUsd = unencumberedCash <= targetSlotUsd * 1.12
+  // 계좌 전체 자산의 1/3(33.33%) 균등 3분할 × 방어 비중 계수(100%/65%/50%/35%) 적용
+  const targetSlotUsd = totalEquity * (1 / 3) * sizeMultiplier;
+  const effectiveSlotUsd = (sizeMultiplier >= 0.99 && unencumberedCash <= targetSlotUsd * 1.12)
     ? unencumberedCash * 0.98
     : targetSlotUsd;
   const liqUsd = Number(item.candidate?.liquidityUsd || item.liquidityUsd || 500000);
@@ -936,15 +1226,18 @@ function runSizeAgent(item, portfolio, config, customCapPct = null) {
     return {
       bot: 'SIZE',
       dollars: 0,
+      sizeMultiplier,
       reason: `산정 금액($${calculatedDollars})이 최소 주문($${minOrderUsd}) 미만 -> $0 반환`
     };
   }
 
+  const multPct = Math.round(sizeMultiplier * 100);
   return {
     bot: 'SIZE',
     dollars: calculatedDollars,
+    sizeMultiplier,
     kellyPct: Number((slotShare * 100).toFixed(2)),
-    reason: `계좌 3분할 균등 배분(1/3 · 손익비 1:${item.candidate?.rrRatio || 1.4}) 통과 -> $${calculatedDollars} 배분`
+    reason: `계좌 3분할 × 방어비중 ${multPct}%(손익비 1:${item.candidate?.rrRatio || 1.4}) 통과 -> $${calculatedDollars} 배분`
   };
 }
 
@@ -1005,6 +1298,10 @@ function runFillsAgent(candidate, sizeResult) {
     entryPriceUsd,
     currentPriceUsd: entryPriceUsd,
     dollars,
+    sizeMultiplier: Number(sizeResult.sizeMultiplier ?? candidate.htfRegime?.sizeMultiplier ?? 1.0),
+    htfScore: Number(candidate.htfRegime?.score ?? 0),
+    htfRegimeName: candidate.htfRegime?.regimeName || '박스/중립',
+    defenseMode: candidate.htfRegime?.mode || 'adaptive',
     feeUsd,
     effectiveFeePct,
     estimatedSlippagePct: 0.03,
@@ -1616,6 +1913,10 @@ async function askOptionSupportResistanceAI(symbolInput, userQuestion = '', gemi
 module.exports = {
   DEFAULT_GEMINI_KEY,
   STOPHUNT_UNIVERSE,
+  DEFENSE_MODES,
+  normalizeDefenseMode,
+  evaluateDefenseMultiplier,
+  fetchHtfTrendRegime,
   getStopHuntSessionInfo,
   analyzeStopHuntCandidate,
   RWA_SECTORS,
