@@ -343,7 +343,8 @@
     const side = String(signal.direction || '').toUpperCase() === 'SHORT' ? 'sell' : 'buy';
     const targetLeverage = Math.max(1, Math.min(50, Math.round(Number(signal.leverage || 30))));
     let appliedLeverage = targetLeverage;
-    for (const tryLev of Array.from(new Set([targetLeverage, 30, 25, 20, 15, 10]))) {
+    const levCandidates = Array.from(new Set([targetLeverage, ...[30, 25, 20, 15, 10, 5].filter((v) => v <= targetLeverage)]));
+    for (const tryLev of levCandidates) {
       try {
         await varApi('/api/settlement_pools/set_leverage', {
           method: 'POST',
@@ -352,7 +353,7 @@
         appliedLeverage = tryLev;
         break;
       } catch {
-        // 종목별 최대 레버리지 제한 시 다음 배율로 자동 폴백
+        // 종목별 최대 레버리지 제한 시 하향 배율로만 안전 폴백 (절대 targetLeverage 초과 상향 금지)
       }
     }
 

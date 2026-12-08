@@ -187,24 +187,25 @@ let cachedVariationalMap = new Map();
 let cachedVariationalAt = 0;
 
 // ============================================================================
-// [상승장·하락장 3중 방어 엔진: HTF(1H+1D) 추세 레짐 분석 & 변동성적응 비중 차등]
-//  - adaptive (기본값 · 변동성적응): ±3 극단 원웨이만 차단, ±2는 35%, ±1은 65%, 순추세/박스 100%
-//  - balanced (밸런스): ±2~3 강한 원웨이 차단, ±1은 50% 반비중, 순추세/박스 100%
+// [듀얼 Pro-4: 상승장·하락장 방어 + 정배 추세눌림 A+ 엔진]
+//  - balanced (기본값 · Pro-4 밸런스): ±2~3 강한 원웨이 역추세 차단, ±1은 50% 반비중, 순추세/박스 100%
+//  - adaptive (변동성적응): ±3 극단 원웨이만 차단, ±2는 35%, ±1은 65%, 순추세/박스 100%
 //  - strict   (엄격): ±1 이상 역추세 전면 차단 (순추세·박스장만 진입)
 //  - off      (해제): 추세 방어 미적용 (100% 진입)
+//  + 정배 추세눌림 A+ 엔진 (TREND_PB): |HTF|>=2 & 1H ADX>=22 강추세 정배 시 15m EMA20 눌림목 반전 + 리스크고정 자동레버리지(5~20x)
 // ============================================================================
 const DEFENSE_MODES = {
-  adaptive: {
-    id: 'adaptive',
-    label: '변동성적응 (기본)',
-    shortLabel: '변동성적응',
-    description: '±3 극단 원웨이 차단 · ±2 35% · ±1 65% · 순추세/박스 100% (변동성장 수익 보존)'
-  },
   balanced: {
     id: 'balanced',
-    label: '밸런스',
+    label: '듀얼 Pro-4 밸런스 (기본)',
     shortLabel: '밸런스',
-    description: '±2~3 강한 원웨이 차단 · ±1 50% 반비중 · 순추세/박스 100%'
+    description: '±2~3 역추세 차단 · ±1 50% 반비중 · 강추세(|HTF|>=2 & ADX>=22) 정배 눌림목 A+ 밀고가기'
+  },
+  adaptive: {
+    id: 'adaptive',
+    label: '변동성적응',
+    shortLabel: '변동성적응',
+    description: '±3 극단 원웨이 차단 · ±2 35% · ±1 65% · 순추세/박스 100%'
   },
   strict: {
     id: 'strict',
@@ -221,11 +222,11 @@ const DEFENSE_MODES = {
 };
 
 function normalizeDefenseMode(mode) {
-  const m = String(mode || 'adaptive').toLowerCase().trim();
-  return DEFENSE_MODES[m] ? m : 'adaptive';
+  const m = String(mode || 'balanced').toLowerCase().trim();
+  return DEFENSE_MODES[m] ? m : 'balanced';
 }
 
-function evaluateDefenseMultiplier(htfScore, direction, mode = 'adaptive') {
+function evaluateDefenseMultiplier(htfScore, direction, mode = 'balanced') {
   const normMode = normalizeDefenseMode(mode);
   const score = Number(htfScore || 0);
   const isLong = String(direction || 'LONG').toUpperCase() === 'LONG';
@@ -245,7 +246,7 @@ function evaluateDefenseMultiplier(htfScore, direction, mode = 'adaptive') {
     if (counterSeverity === 1) return { mode: normMode, counterSeverity, isAligned, sizeMultiplier: 0.5, blocked: false };
     return { mode: normMode, counterSeverity, isAligned, sizeMultiplier: 1.0, blocked: false };
   }
-  // adaptive (기본값 · 변동성적응)
+  // adaptive (변동성적응)
   if (counterSeverity >= 3) return { mode: normMode, counterSeverity, isAligned, sizeMultiplier: 0, blocked: true };
   if (counterSeverity === 2) return { mode: normMode, counterSeverity, isAligned, sizeMultiplier: 0.35, blocked: false };
   if (counterSeverity === 1) return { mode: normMode, counterSeverity, isAligned, sizeMultiplier: 0.65, blocked: false };
@@ -262,13 +263,74 @@ function computeEmaSeries(values, period) {
   return out;
 }
 
+function computeRsiLast(values, period = 14) {
+  if (!Array.isArray(values) || values.length < period + 2) return 50;
+  let gain = 0;
+  let loss = 0;
+  for (let i = values.length - period; i < values.length; i++) {
+    const d = values[i] - values[i - 1];
+    if (d > 0) gain += d;
+    else loss -= d;
+  }
+  if (loss === 0) return 100;
+  const rs = (gain / period) / (loss / period);
+  return Number((100 - (100 / (1 + rs))).toFixed(1));
+}
+
+function computeAdxFromBars(bars, period = 14) {
+  if (!Array.isArray(bars) || bars.length < period * 2 + 2) {
+    return { adx: 0, pdi: 0, mdi: 0 };
+  }
+  const tr = [];
+  const pdm = [];
+  const mdm = [];
+  for (let i = 1; i < bars.length; i++) {
+    const c = bars[i];
+    const p = bars[i - 1];
+    tr.push(Math.max(c.high - c.low, Math.abs(c.high - p.close), Math.abs(c.low - p.close)));
+    const up = c.high - p.high;
+    const dn = p.low - c.low;
+    pdm.push(up > dn && up > 0 ? up : 0);
+    mdm.push(dn > up && dn > 0 ? dn : 0);
+  }
+  let atr = tr.slice(0, period).reduce((a, b) => a + b, 0);
+  let sp = pdm.slice(0, period).reduce((a, b) => a + b, 0);
+  let sm = mdm.slice(0, period).reduce((a, b) => a + b, 0);
+  const dx = [];
+  let lastPdi = 0;
+  let lastMdi = 0;
+  for (let i = period; i < tr.length; i++) {
+    atr = atr - atr / period + tr[i];
+    sp = sp - sp / period + pdm[i];
+    sm = sm - sm / period + mdm[i];
+    const pdi = atr > 0 ? (100 * sp / atr) : 0;
+    const mdi = atr > 0 ? (100 * sm / atr) : 0;
+    lastPdi = pdi;
+    lastMdi = mdi;
+    dx.push((pdi + mdi) > 0 ? (100 * Math.abs(pdi - mdi) / (pdi + mdi)) : 0);
+  }
+  if (dx.length < period) {
+    return { adx: 0, pdi: Number(lastPdi.toFixed(1)), mdi: Number(lastMdi.toFixed(1)) };
+  }
+  let adx = dx.slice(0, period).reduce((a, b) => a + b, 0) / period;
+  for (let i = period; i < dx.length; i++) {
+    adx = ((adx * (period - 1)) + dx[i]) / period;
+  }
+  return {
+    adx: Number(adx.toFixed(1)),
+    pdi: Number(lastPdi.toFixed(1)),
+    mdi: Number(lastMdi.toFixed(1))
+  };
+}
+
 const htfCandleCache = new Map();
 const HTF_CACHE_TTL_MS = 3 * 60 * 1000; // 3분 캐싱 (1분 킬존 스캔 시 API 부하 방지)
 
-async function fetchHtfClosesForSymbol(item, interval = '1h') {
+async function fetchHtfBarsForSymbol(item, interval = '1h') {
   const isDaily = interval === '1d';
   const now = Date.now();
   const days = isDaily ? 100 : 14;
+  const minLen = isDaily ? 22 : 55;
 
   // 1) Hyperliquid (크립토)
   if (item.hlCoin) {
@@ -280,9 +342,11 @@ async function fetchHtfClosesForSymbol(item, interval = '1h') {
         req: { coin: item.hlCoin, interval: isDaily ? '1d' : '1h', startTime: now - days * 86400 * 1000, endTime: now }
       })
     }, 4500);
-    if (hlRes.ok && Array.isArray(hlRes.data) && hlRes.data.length >= (isDaily ? 22 : 55)) {
-      const closes = hlRes.data.map(k => Number(k.c)).filter(v => Number.isFinite(v) && v > 0);
-      if (closes.length >= (isDaily ? 22 : 55)) return { ok: true, source: 'Hyperliquid', closes };
+    if (hlRes.ok && Array.isArray(hlRes.data) && hlRes.data.length >= minLen) {
+      const bars = hlRes.data
+        .map(k => ({ time: Number(k.t), open: Number(k.o), high: Number(k.h), low: Number(k.l), close: Number(k.c) }))
+        .filter(b => Number.isFinite(b.close) && b.close > 0);
+      if (bars.length >= minLen) return { ok: true, source: 'Hyperliquid', bars };
     }
   }
 
@@ -293,9 +357,11 @@ async function fetchHtfClosesForSymbol(item, interval = '1h') {
       {},
       4500
     );
-    if (bvRes.ok && Array.isArray(bvRes.data) && bvRes.data.length >= (isDaily ? 22 : 55)) {
-      const closes = bvRes.data.map(k => Number(k[4])).filter(v => Number.isFinite(v) && v > 0);
-      if (closes.length >= (isDaily ? 22 : 55)) return { ok: true, source: 'Binance', closes };
+    if (bvRes.ok && Array.isArray(bvRes.data) && bvRes.data.length >= minLen) {
+      const bars = bvRes.data
+        .map(k => ({ time: Number(k[0]), open: Number(k[1]), high: Number(k[2]), low: Number(k[3]), close: Number(k[4]) }))
+        .filter(b => Number.isFinite(b.close) && b.close > 0);
+      if (bars.length >= minLen) return { ok: true, source: 'Binance', bars };
     }
   }
 
@@ -306,14 +372,23 @@ async function fetchHtfClosesForSymbol(item, interval = '1h') {
     const prePost = isDaily ? 'false' : 'true';
     const yUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(item.yahoo)}?interval=${yInt}&range=${yRange}&includePrePost=${prePost}`;
     const yRes = await fetchJson(yUrl, {}, 5500);
-    const quoteCloses = yRes.data?.chart?.result?.[0]?.indicators?.quote?.[0]?.close;
-    if (Array.isArray(quoteCloses)) {
-      const closes = quoteCloses.map(Number).filter(v => Number.isFinite(v) && v > 0);
-      if (closes.length >= (isDaily ? 22 : 55)) return { ok: true, source: 'Yahoo', closes };
+    const r0 = yRes.data?.chart?.result?.[0];
+    const ts = r0?.timestamp || [];
+    const q = r0?.indicators?.quote?.[0] || {};
+    const bars = [];
+    for (let i = 0; i < ts.length; i++) {
+      const c = Number(q.close?.[i]);
+      if (Number.isFinite(c) && c > 0) {
+        const o = Number(q.open?.[i]) || c;
+        const h = Number(q.high?.[i]) || Math.max(o, c);
+        const l = Number(q.low?.[i]) || Math.min(o, c);
+        bars.push({ time: ts[i] * 1000, open: o, high: h, low: l, close: c });
+      }
     }
+    if (bars.length >= minLen) return { ok: true, source: 'Yahoo', bars };
   }
 
-  return { ok: false, source: 'unavailable', closes: [] };
+  return { ok: false, source: 'unavailable', bars: [] };
 }
 
 async function fetchHtfTrendRegime(item, liveMarkPrice = 0) {
@@ -322,16 +397,20 @@ async function fetchHtfTrendRegime(item, liveMarkPrice = 0) {
   let cached = htfCandleCache.get(key);
   if (!cached || (now - cached.updatedAt > HTF_CACHE_TTL_MS)) {
     const [h1Res, d1Res] = await Promise.all([
-      fetchHtfClosesForSymbol(item, '1h'),
-      fetchHtfClosesForSymbol(item, '1d')
+      fetchHtfBarsForSymbol(item, '1h'),
+      fetchHtfBarsForSymbol(item, '1d')
     ]);
     if (h1Res.ok && d1Res.ok) {
-      cached = { updatedAt: now, h1Closes: h1Res.closes, d1Closes: d1Res.closes };
+      cached = { updatedAt: now, h1Bars: h1Res.bars, d1Bars: d1Res.bars };
       htfCandleCache.set(key, cached);
     } else if (!cached) {
       return {
         ok: false,
         score: 0,
+        adx1h: 0,
+        pdi1h: 0,
+        mdi1h: 0,
+        trendRegime: 'VOLATILE_CHOP',
         ema1hDir: 'FLAT',
         slope1hPct: 0,
         chg4hPct: 0,
@@ -341,15 +420,19 @@ async function fetchHtfTrendRegime(item, liveMarkPrice = 0) {
     }
   }
 
-  const h1 = [...cached.h1Closes];
-  const d1 = [...cached.d1Closes];
-  if (liveMarkPrice > 0 && h1.length) {
-    const ratio = liveMarkPrice / h1[h1.length - 1];
+  const h1Bars = cached.h1Bars.map(b => ({ ...b }));
+  const d1Closes = cached.d1Bars.map(b => b.close);
+  if (liveMarkPrice > 0 && h1Bars.length) {
+    const lastBar = h1Bars[h1Bars.length - 1];
+    const ratio = liveMarkPrice / lastBar.close;
     if (ratio >= 0.85 && ratio <= 1.15) {
-      h1[h1.length - 1] = liveMarkPrice;
+      lastBar.close = liveMarkPrice;
+      lastBar.high = Math.max(lastBar.high, liveMarkPrice);
+      lastBar.low = Math.min(lastBar.low, liveMarkPrice);
     }
   }
 
+  const h1 = h1Bars.map(b => b.close);
   const e20_1h = computeEmaSeries(h1, 20);
   const e50_1h = computeEmaSeries(h1, 50);
   const last1h = h1[h1.length - 1];
@@ -360,7 +443,11 @@ async function fetchHtfTrendRegime(item, liveMarkPrice = 0) {
   const slope1hPct = prev20 > 0 ? Number((((cur20 - prev20) / prev20) * 100).toFixed(2)) : 0;
   const chg4hPct = prev4hClose > 0 ? Number((((last1h - prev4hClose) / prev4hClose) * 100).toFixed(2)) : 0;
 
-  const e20_1d = computeEmaSeries(d1, 20);
+  // 직전 마감 1시간봉 기준 ADX(14) 산출 (장중 미마감 봉 흔들림 노이즈 방지)
+  const closedH1 = h1Bars.length > 35 ? h1Bars.slice(0, -1) : h1Bars;
+  const adxObj = computeAdxFromBars(closedH1.slice(-55), 14);
+
+  const e20_1d = computeEmaSeries(d1Closes, 20);
   const dE20 = e20_1d[e20_1d.length - 1];
   const dVsE20Pct = dE20 > 0 ? Number((((last1h - dE20) / dE20) * 100).toFixed(2)) : 0;
 
@@ -382,14 +469,193 @@ async function fetchHtfTrendRegime(item, liveMarkPrice = 0) {
   else if (score === -2) regimeName = '강한 하락장';
   else if (score <= -3) regimeName = '극단 하락 원웨이';
 
+  const isStrongBull = score >= 2 && adxObj.adx >= 22 && adxObj.pdi > adxObj.mdi;
+  const isStrongBear = score <= -2 && adxObj.adx >= 22 && adxObj.mdi > adxObj.pdi;
+  const trendRegime = isStrongBull ? 'BULL_TREND' : (isStrongBear ? 'BEAR_TREND' : 'VOLATILE_CHOP');
+
   return {
     ok: true,
     score,
+    adx1h: adxObj.adx,
+    pdi1h: adxObj.pdi,
+    mdi1h: adxObj.mdi,
+    trendRegime,
     ema1hDir: cur20 > cur50 ? 'UP' : (cur20 < cur50 ? 'DN' : 'FLAT'),
     slope1hPct,
     chg4hPct,
     dVsE20Pct,
     regimeName
+  };
+}
+
+/**
+ * [듀얼 Pro-4 엔진 B: 정배 추세눌림 A+ (Trend Pullback)]
+ * - 강한 정배 추세장(|HTF|>=2 & 1H ADX>=22 & DI 일치)에서만 작동
+ * - 직전 마감 15분봉(candles[n-2])의 EMA20 눌림목 반전 캔들 + RSI 식힘 + 거래량 확정 시 정배 방향 진입
+ * - 손절폭 연동 리스크 패리티 자동 레버리지(5x~20x · 1R 손실 = 슬롯 증거금 ~15%)
+ * - 추세 전용 트레일링 청산(TP1 +1.35R / 수익잠금 +1.25R / 0.55R 트레일링 / 상한 +4.5R)
+ */
+function analyzeTrendPullbackCandidate(item, candles, sessionInfo, varInfo = null, htfInfo = null) {
+  const baseOut = {
+    triggered: false,
+    eligibleSession: false,
+    regimeReady: false,
+    direction: null,
+    leverage: item.hlCoin ? 15 : 10,
+    reason: '대기'
+  };
+
+  if (!htfInfo?.ok || !Array.isArray(candles) || candles.length < 56) {
+    return { ...baseOut, reason: '15m/HTF 캔들 데이터 부족' };
+  }
+  if (sessionInfo?.isWeekend) {
+    return { ...baseOut, reason: '주말 휴장 가드' };
+  }
+
+  const isEwy = item.symbol.includes('EWY') || item.varTicker === 'EWY';
+  const eligibleSession = Boolean(sessionInfo?.isActiveHours || (isEwy && sessionInfo?.isKoreaOpenKillzone));
+  if (!eligibleSession) {
+    return { ...baseOut, reason: '런던/미장 활성시간(03:00~16:00 ET) 외 대기' };
+  }
+
+  const isBull = htfInfo.trendRegime === 'BULL_TREND';
+  const isBear = htfInfo.trendRegime === 'BEAR_TREND';
+  if (!isBull && !isBear) {
+    return {
+      ...baseOut,
+      eligibleSession: true,
+      reason: `강추세 미충족 (HTF ${htfInfo.score > 0 ? '+' : ''}${htfInfo.score} · ADX ${htfInfo.adx1h} < 22 또는 |HTF|<2)`
+    };
+  }
+
+  const direction = isBull ? 'LONG' : 'SHORT';
+  // 직전 확정 마감 15분봉(n-2) 기준 판정 (장중 미마감 가짜 휩쏘 원천 차단)
+  const i = candles.length - 2;
+  const bar = candles[i];
+  const prev = candles[i - 1];
+  if (!bar || !prev) return { ...baseOut, eligibleSession: true, regimeReady: true, direction, reason: '캔들 부족' };
+
+  // 마지막 마감봉이 25분 이상 오래된 경우(장 마감/데이터 정체) 진입 차단
+  const barAgeMin = (Date.now() - Number(bar.time || 0)) / 60000;
+  if (Number.isFinite(barAgeMin) && barAgeMin > 35) {
+    return { ...baseOut, eligibleSession: true, regimeReady: true, direction, reason: `마감 캔들 경과(${Math.round(barAgeMin)}분)` };
+  }
+
+  const closedSeries = candles.slice(0, i + 1);
+  const closes = closedSeries.map(c => c.close);
+  const e20 = computeEmaSeries(closes, 20);
+  const e50 = computeEmaSeries(closes, 50);
+  const e20Now = e20[i];
+  const e20Prev = e20[i - 1];
+  const e50Now = e50[i];
+  const emaGapPct = e50Now > 0 ? ((e20Now - e50Now) / e50Now) * 100 : 0;
+  const e20SlopePct = e20[i - 4] > 0 ? ((e20Now - e20[i - 4]) / e20[i - 4]) * 100 : 0;
+
+  if (isBull && !(emaGapPct > 0.15 && e20SlopePct > 0.05)) {
+    return { ...baseOut, eligibleSession: true, regimeReady: true, direction, reason: `15m EMA20/50 상승 정배열 대기 (이격 ${emaGapPct.toFixed(2)}%)` };
+  }
+  if (isBear && !(emaGapPct < -0.15 && e20SlopePct < -0.05)) {
+    return { ...baseOut, eligibleSession: true, regimeReady: true, direction, reason: `15m EMA20/50 하락 역배열 대기 (이격 ${emaGapPct.toFixed(2)}%)` };
+  }
+
+  const atrSlice = closedSeries.slice(i - 14, i + 1);
+  const atr = atrSlice.reduce((s, c) => s + (c.high - c.low), 0) / atrSlice.length;
+  if (!atr || atr <= 0) return { ...baseOut, eligibleSession: true, regimeReady: true, direction, reason: 'ATR 산출 불가' };
+
+  const rsi = computeRsiLast(closes.slice(i - 20, i + 1), 14);
+  const volSlice = closedSeries.slice(i - 20, i);
+  const volAvg = volSlice.reduce((s, c) => s + Number(c.volume || 0), 0) / volSlice.length;
+  const volOk = volAvg <= 0 || Number(bar.volume || 0) >= volAvg * 0.85;
+
+  let pullbackOk = false;
+  let waitDetail = '';
+  if (isBull) {
+    const touched = bar.low <= e20Now * 1.001 || prev.low <= e20Prev * 1.001;
+    const held = bar.low >= e50Now * 0.996;
+    const lowerWick = Math.min(bar.open, bar.close) - bar.low;
+    const body = bar.close - bar.open;
+    const rejectOk = body > atr * 0.30 && bar.close > e20Now && (bar.close > prev.close) && (lowerWick >= body * 0.25 || bar.close > prev.high);
+    const rsiOk = rsi >= 44 && rsi <= 64;
+    pullbackOk = touched && held && rejectOk && rsiOk && volOk;
+    if (!touched) waitDetail = '15m EMA20 눌림 터치 대기';
+    else if (!held) waitDetail = '15m EMA50 지지 이탈';
+    else if (!rejectOk) waitDetail = '상방 반전 양봉 확정 대기';
+    else if (!rsiOk) waitDetail = `RSI 구간 외 (${rsi} · 목표 44~64)`;
+    else if (!volOk) waitDetail = '거래량 평균 85% 미달';
+  } else {
+    const touched = bar.high >= e20Now * 0.999 || prev.high >= e20Prev * 0.999;
+    const held = bar.high <= e50Now * 1.004;
+    const upperWick = bar.high - Math.max(bar.open, bar.close);
+    const body = bar.open - bar.close;
+    const rejectOk = body > atr * 0.30 && bar.close < e20Now && (bar.close < prev.close) && (upperWick >= body * 0.25 || bar.close < prev.low);
+    const rsiOk = rsi >= 36 && rsi <= 56;
+    pullbackOk = touched && held && rejectOk && rsiOk && volOk;
+    if (!touched) waitDetail = '15m EMA20 반등 저항 터치 대기';
+    else if (!held) waitDetail = '15m EMA50 상방 돌파 이탈';
+    else if (!rejectOk) waitDetail = '하방 반전 음봉 확정 대기';
+    else if (!rsiOk) waitDetail = `RSI 구간 외 (${rsi} · 목표 36~56)`;
+    else if (!volOk) waitDetail = '거래량 평균 85% 미달';
+  }
+
+  if (!pullbackOk) {
+    return { ...baseOut, eligibleSession: true, regimeReady: true, direction, rsi, reason: waitDetail };
+  }
+
+  const liveMark = varInfo?.markPrice || candles[candles.length - 1].close || bar.close;
+  const execPrice = direction === 'LONG'
+    ? (varInfo?.askPrice || liveMark)
+    : (varInfo?.bidPrice || liveMark);
+
+  // 마감 캔들 종가 대비 이미 0.45% 넘게 추격 이탈한 경우 뒤늦은 추격 진입 차단
+  const driftPct = bar.close > 0 ? (Math.abs(execPrice - bar.close) / bar.close) * 100 : 0;
+  if (driftPct > 0.45) {
+    return { ...baseOut, eligibleSession: true, regimeReady: true, direction, rsi, reason: `마감가 대비 추격 괴리 초과 (${driftPct.toFixed(2)}% > 0.45%)` };
+  }
+
+  const recent5 = closedSeries.slice(i - 4, i + 1);
+  const swingStop = isBull
+    ? Math.min(...recent5.map(c => c.low)) - atr * 0.20
+    : Math.max(...recent5.map(c => c.high)) + atr * 0.20;
+  const rawRisk = isBull ? (execPrice - swingStop) : (swingStop - execPrice);
+  if (rawRisk <= 0) {
+    return { ...baseOut, eligibleSession: true, regimeReady: true, direction, rsi, reason: '스윙 손절선 역전' };
+  }
+  const riskUnit = Math.max(execPrice * 0.0035, Math.min(rawRisk, atr * 1.8));
+  const stopDistPct = Number(((riskUnit / execPrice) * 100).toFixed(2));
+  if (stopDistPct < 0.35 || stopDistPct > 2.20) {
+    return { ...baseOut, eligibleSession: true, regimeReady: true, direction, rsi, reason: `손절폭 기준 외 (${stopDistPct}% · 허용 0.35~2.20%)` };
+  }
+
+  // 리스크 패리티 자동 레버리지: 1R 손실 ≈ 슬롯 증거금 15% (계좌 전체 ~5%)
+  const maxTrendLev = item.hlCoin ? 20 : 15;
+  const leverage = Math.max(5, Math.min(maxTrendLev, Math.round(15 / stopDistPct)));
+
+  const stopPriceUsd = formatPricePrecise(isBull ? (execPrice - riskUnit) : (execPrice + riskUnit));
+  const tp1PriceUsd = formatPricePrecise(isBull ? (execPrice + riskUnit * 1.35) : (execPrice - riskUnit * 1.35));
+  const tp2PriceUsd = formatPricePrecise(isBull ? (execPrice + riskUnit * 2.50) : Math.max(execPrice * 0.5, execPrice - riskUnit * 2.50));
+  const tpCapPriceUsd = formatPricePrecise(isBull ? (execPrice + riskUnit * 4.50) : Math.max(execPrice * 0.5, execPrice - riskUnit * 4.50));
+
+  return {
+    triggered: true,
+    eligibleSession: true,
+    regimeReady: true,
+    strategyType: 'TREND_PB',
+    direction,
+    leverage,
+    priceUsd: formatPricePrecise(execPrice),
+    stopPriceUsd,
+    tp1PriceUsd,
+    tp2PriceUsd,
+    tpCapPriceUsd,
+    tp1RrRatio: 1.35,
+    rrRatio: 2.50,
+    trailingDistR: 0.55,
+    baseLockR: 1.25,
+    stopDistPct,
+    rsi,
+    emaGapPct: Number(emaGapPct.toFixed(2)),
+    barTime: bar.time,
+    reason: `[정배 추세눌림 A+ ${direction} ${leverage}x] HTF ${htfInfo.score > 0 ? '+' : ''}${htfInfo.score} · ADX ${htfInfo.adx1h} · 15m EMA20 눌림반전(RSI ${rsi} · SL ${stopDistPct}%)`
   };
 }
 
@@ -498,6 +764,8 @@ function getStopHuntSessionInfo(refDate = new Date()) {
   // 미장 정규장 개장 벨 직후 3분(09:29~09:32 ET) 프리마켓->본장 오라클 전환 휩쏘 가드 구간
   const isNyOpenBellTransition = !isWeekend && (nyMinutesTotal >= 569 && nyMinutesTotal <= 572);
   const isLondonOpenZone = !isWeekend && (nyMinutesTotal >= 150 && nyMinutesTotal <= 270);
+  // 런던+미장 활성 추세장 구간 (03:00 ~ 16:00 ET): 정배 추세눌림 A+ 엔진 가동 시간대
+  const isActiveHours = !isWeekend && (nyMinutesTotal >= 180 && nyMinutesTotal <= 960);
 
   // 한국장 개장 스탑헌팅 킬존 (EWY 전용): 평일 아침 08:45 ~ 10:15 KST
   const kstMinutesTotal = kstHour * 60 + kstMin;
@@ -507,11 +775,11 @@ function getStopHuntSessionInfo(refDate = new Date()) {
   if (isWeekend && isKoreaWeekend) {
     sessionLabel = '[주말 휴장 가드 작동 중 (토·일 시장 휴장 — 자동 진입 중지)]';
   } else if (isKoreaOpenKillzone) {
-    sessionLabel = '[한국장 개장 EWY 스탑헌팅 킬존 작동 중 (08:45~10:15 KST · EWY 전용)]';
+    sessionLabel = '[한국장 개장 EWY 킬존 + 추세눌림 A+ 감시 (08:45~10:15 KST)]';
   } else if (isNyPreOpenKillzone) {
-    sessionLabel = '[미장 개장 전후 7종목 스탑헌팅 골든타임 작동 중 (07:30~10:30 ET / 21:30~00:30 KST)]';
-  } else if (isLondonOpenZone) {
-    sessionLabel = '[유럽/런던 세션 감시 중 · 미장 킬존(21:30 KST) 대기]';
+    sessionLabel = '[미장 킬존 스탑헌팅 + 추세눌림 A+ 듀얼 가동 (07:30~10:30 ET)]';
+  } else if (isActiveHours) {
+    sessionLabel = '[런던/미장 활성장 — 정배 추세눌림 A+ 감시 중 (03:00~16:00 ET)]';
   }
 
   return {
@@ -523,6 +791,7 @@ function getStopHuntSessionInfo(refDate = new Date()) {
     isNyOpenBellTransition,
     isKoreaOpenKillzone,
     isLondonOpenZone,
+    isActiveHours,
     sessionLabel
   };
 }
@@ -555,7 +824,7 @@ async function fetchStopHuntCandles(item, varMap = null) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         type: 'candleSnapshot',
-        req: { coin: item.hlCoin, interval: '15m', startTime: now - 40 * 15 * 60 * 1000, endTime: now }
+        req: { coin: item.hlCoin, interval: '15m', startTime: now - 68 * 15 * 60 * 1000, endTime: now }
       })
     }, 4500);
     if (hlRes.ok && Array.isArray(hlRes.data) && hlRes.data.length >= 12) {
@@ -581,8 +850,8 @@ async function fetchStopHuntCandles(item, varMap = null) {
   // 2) Binance Vision 15m 폴백 (BTC/ETH/SOL)
   if (item.pair) {
     const urls = [
-      `https://data-api.binance.vision/api/v3/klines?symbol=${item.pair}&interval=15m&limit=40`,
-      `https://api.binance.com/api/v3/klines?symbol=${item.pair}&interval=15m&limit=40`
+      `https://data-api.binance.vision/api/v3/klines?symbol=${item.pair}&interval=15m&limit=68`,
+      `https://api.binance.com/api/v3/klines?symbol=${item.pair}&interval=15m&limit=68`
     ];
     for (const u of urls) {
       const res = await fetchJson(u, {}, 4500);
@@ -626,7 +895,7 @@ async function fetchStopHuntCandles(item, varMap = null) {
       }
     }
     if (rawCandles.length >= 12) {
-      const sliced = rawCandles.slice(-40);
+      const sliced = rawCandles.slice(-68);
       return {
         ok: true,
         source: varInfo ? `Variational DEX (Mark $${formatPricePrecise(varInfo.markPrice)})` : 'NASDAQ Pre/Reg 15m',
@@ -823,6 +1092,10 @@ function analyzeStopHuntCandidate(item, candles, sourceName, sessionInfo, varInf
   const htfRegime = {
     ok: Boolean(htfInfo?.ok),
     score: htfScore,
+    adx1h: htfInfo?.adx1h ?? 0,
+    pdi1h: htfInfo?.pdi1h ?? 0,
+    mdi1h: htfInfo?.mdi1h ?? 0,
+    trendRegime: htfInfo?.trendRegime || 'VOLATILE_CHOP',
     regimeName: htfInfo?.regimeName || '박스/중립',
     ema1hDir: htfInfo?.ema1hDir || 'FLAT',
     slope1hPct: htfInfo?.slope1hPct ?? 0,
@@ -835,21 +1108,29 @@ function analyzeStopHuntCandidate(item, candles, sourceName, sessionInfo, varInf
     blocked: defEval.blocked
   };
 
+  // 듀얼 Pro-4 엔진 B: 정배 추세눌림 A+ 동시 분석
+  const trendPullback = analyzeTrendPullbackCandidate(item, candles, sessionInfo, varInfo, htfInfo);
+
   return {
     symbol: item.symbol,
     name: item.name,
     tier: item.tier,
     contract: item.varTicker || item.symbol,
     source: sourceName,
+    strategyType: 'STOPHUNT',
+    leverage: 30,
+    baseLockR: 1.05,
     sessionLabel: sessionInfo.sessionLabel,
     isWeekend: Boolean(sessionInfo.isWeekend),
     isNyPreOpenKillzone: sessionInfo.isNyPreOpenKillzone,
     isNyOpenBellTransition: Boolean(sessionInfo.isNyOpenBellTransition),
+    isActiveHours: Boolean(sessionInfo.isActiveHours),
     isRwaEtf: Boolean(item.yahoo && !item.hlCoin),
     isCrypto: Boolean(item.hlCoin),
     isKoreaOpenKillzone: Boolean(sessionInfo.isKoreaOpenKillzone),
     isKoreaSessionActive,
     htfRegime,
+    trendPullback,
     priceUsd: formatPricePrecise(execPrice),
     markPriceUsd: formatPricePrecise(markPrice),
     bidPriceUsd: formatPricePrecise(varInfo?.bidPrice || markPrice),
@@ -911,7 +1192,7 @@ function analyzeStopHuntCandidate(item, candles, sourceName, sessionInfo, varInf
 async function runScanAgent(config, wmStatus = 'READY') {
   const sessionInfo = getStopHuntSessionInfo();
   const varMap = await fetchVariationalMarketMap();
-  const defenseMode = normalizeDefenseMode(config?.defenseMode || 'adaptive');
+  const defenseMode = normalizeDefenseMode(config?.defenseMode || 'balanced');
   const qualified = [];
   const skippedByScan = [];
 
@@ -953,19 +1234,88 @@ async function runScanAgent(config, wmStatus = 'READY') {
 
 async function runVetAgent(candidates, config) {
   const vetResults = [];
+  const trendEngineEnabled = config?.trendEngineEnabled !== undefined ? Boolean(config.trendEngineEnabled) : true;
+  const activeDefenseMode = normalizeDefenseMode(config?.defenseMode || 'balanced');
+
+  const tryPromoteTrendPullback = (cand) => {
+    if (!trendEngineEnabled || cand.isWeekend) return null;
+    const tp = cand.trendPullback;
+    if (!tp || !tp.triggered) return null;
+    const promoted = {
+      ...cand,
+      strategyType: 'TREND_PB',
+      direction: tp.direction,
+      leverage: tp.leverage,
+      priceUsd: tp.priceUsd,
+      stopPriceUsd: tp.stopPriceUsd,
+      tp1PriceUsd: tp.tp1PriceUsd,
+      tp2PriceUsd: tp.tp2PriceUsd,
+      tpCapPriceUsd: tp.tpCapPriceUsd,
+      tp1RrRatio: tp.tp1RrRatio,
+      rrRatio: tp.rrRatio,
+      trailingDistR: tp.trailingDistR,
+      baseLockR: tp.baseLockR,
+      htfRegime: {
+        ...(cand.htfRegime || {}),
+        mode: activeDefenseMode,
+        isAligned: true,
+        counterSeverity: 0,
+        sizeMultiplier: 1.0,
+        blocked: false
+      }
+    };
+    return {
+      symbol: promoted.symbol,
+      contract: promoted.contract,
+      decision: 'PASS',
+      failedRule: null,
+      strategyType: 'TREND_PB',
+      reason: `${tp.reason} | 진입 $${promoted.priceUsd} -> TP1 $${promoted.tp1PriceUsd}(1:1.35) / Cap $${promoted.tpCapPriceUsd}(1:4.5) / SL $${promoted.stopPriceUsd}`,
+      candidate: promoted
+    };
+  };
 
   for (const cand of candidates) {
     const dirLabel = cand.direction === 'SHORT' ? 'SHORT(모의 매도)' : 'LONG(모의 매수)';
     const moveSign = cand.huntMovePct >= 0 ? `+${cand.huntMovePct}% 급등` : `${cand.huntMovePct}% 급락`;
 
-    // 규칙 0: 주말(토·일) 미국장 휴장 가드 -> 주말에는 스탑헌팅 역추세 매매 전면 중지!
+    // 현재 방어 모드에 맞게 candidate.htfRegime 즉시 동기화 (모드 변경 시 UI/심사 일관성 보장)
+    const htfScorePre = Number(cand.htfRegime?.score ?? 0);
+    const defEvalPre = evaluateDefenseMultiplier(htfScorePre, cand.direction, activeDefenseMode);
+    cand.htfRegime = {
+      ...(cand.htfRegime || { ok: false, score: htfScorePre, regimeName: '박스/중립' }),
+      mode: defEvalPre.mode,
+      counterSeverity: defEvalPre.counterSeverity,
+      isAligned: defEvalPre.isAligned,
+      sizeMultiplier: defEvalPre.sizeMultiplier,
+      blocked: defEvalPre.blocked
+    };
+
+    const rejectOrTrend = (failedRule, reason) => {
+      // 스탑헌팅 조건 미달/차단 시에도 정배 추세눌림 A+ 타점이 확정됐으면 듀얼 엔진 B로 승격 진입!
+      const promoted = tryPromoteTrendPullback(cand);
+      if (promoted) {
+        vetResults.push(promoted);
+        return;
+      }
+      vetResults.push({
+        symbol: cand.symbol,
+        contract: cand.contract,
+        decision: 'REJECT',
+        failedRule,
+        reason,
+        candidate: cand
+      });
+    };
+
+    // 규칙 0: 주말(토·일) 미국장 휴장 가드 -> 주말에는 전면 중지!
     if (cand.isWeekend) {
       vetResults.push({
         symbol: cand.symbol,
         contract: cand.contract,
         decision: 'REJECT',
         failedRule: 0,
-        reason: `[주말 작동 중지 (Weekend Guard)] 미국장 휴장일(토·일)에는 개장 전 스탑헌팅 패턴이 없으므로 진입을 차단합니다 (현재가 $${cand.priceUsd}, 스프레드 ${cand.spreadBps}bps)`,
+        reason: `[주말 작동 중지 (Weekend Guard)] 미국장 휴장일(토·일)에는 자동 진입을 차단합니다 (현재가 $${cand.priceUsd}, 스프레드 ${cand.spreadBps}bps)`,
         candidate: cand
       });
       continue;
@@ -981,14 +1331,7 @@ async function runVetAgent(candidates, config) {
       const waitReason = isEwy
         ? `[시간대 대기] 한국장 킬존(08:45~10:15 KST) 또는 미장 킬존(21:30~00:30 KST) 도래 시 자동 진입합니다`
         : `[시간대 대기] 미장 개장 전후 킬존(21:30~00:30 KST / 07:30~10:30 ET) 시간대 도래 시 즉시 자동 진입합니다`;
-      vetResults.push({
-        symbol: cand.symbol,
-        contract: cand.contract,
-        decision: 'REJECT',
-        failedRule: 6,
-        reason: `${waitReason} (현재 90분 변동 ${moveSign}, 목표 ±${cand.minHuntPct}%~±${cand.maxHuntPct}%)`,
-        candidate: cand
-      });
+      rejectOrTrend(6, `${waitReason} (현재 90분 변동 ${moveSign}, 목표 ±${cand.minHuntPct}%~±${cand.maxHuntPct}%)`);
       continue;
     }
 
@@ -1006,89 +1349,40 @@ async function runVetAgent(candidates, config) {
 
     // 규칙 1: 최소 스탑헌팅 변동폭(하한선) 미달 탈락 (단순 노이즈)
     if (cand.absMovePct < cand.minHuntPct) {
-      vetResults.push({
-        symbol: cand.symbol,
-        contract: cand.contract,
-        decision: 'REJECT',
-        failedRule: 1,
-        reason: `규칙 1 대기 (구간 미달): 90분 변동폭 ${moveSign}(±${cand.absMovePct}%) < 확정 스탑헌팅 하한 ±${cand.minHuntPct}% (목표 ±${cand.minHuntPct}%~±${cand.maxHuntPct}%)`,
-        candidate: cand
-      });
+      rejectOrTrend(1, `규칙 1 대기 (구간 미달): 90분 변동폭 ${moveSign}(±${cand.absMovePct}%) < 확정 스탑헌팅 하한 ±${cand.minHuntPct}% (목표 ±${cand.minHuntPct}%~±${cand.maxHuntPct}%)`);
       continue;
     }
 
     // 규칙 2: 확정 스탑헌팅 상한선(maxHuntPct) 초과 탈락 (원웨이 추세 위험 구간 진입 차단)
     if (cand.absMovePct > cand.maxHuntPct) {
-      vetResults.push({
-        symbol: cand.symbol,
-        contract: cand.contract,
-        decision: 'REJECT',
-        failedRule: 2,
-        reason: `규칙 2 차단 (상한 초과): 90분 변동폭 ${moveSign}(±${cand.absMovePct}%) > 확정 스탑헌팅 상한 ±${cand.maxHuntPct}% (원웨이 추세 위험선 ±${cand.dangerTrendPct}%)`,
-        candidate: cand
-      });
+      rejectOrTrend(2, `규칙 2 차단 (상한 초과): 90분 변동폭 ${moveSign}(±${cand.absMovePct}%) > 확정 스탑헌팅 상한 ±${cand.maxHuntPct}% (원웨이 추세 위험선 ±${cand.dangerTrendPct}%)`);
       continue;
     }
 
     // 규칙 3: 볼린저 밴드 %B 90% 이상 과열 또는 직전 고/저점 스윕 확인
     const sweepOk = cand.reqPeak90 ? (cand.bbPeakPctB >= 90.0) : (cand.bandTouch || cand.sweptPrevLevel);
     if (!sweepOk) {
-      vetResults.push({
-        symbol: cand.symbol,
-        contract: cand.contract,
-        decision: 'REJECT',
-        failedRule: 3,
-        reason: `규칙 3 탈락 (유동성 스윕 미달): 스파이크 극점 %B ${cand.bbPeakPctB ?? '-'}% < 90% 및 직전 고/저점 스윕 없음`,
-        candidate: cand
-      });
+      rejectOrTrend(3, `규칙 3 탈락 (유동성 스윕 미달): 스파이크 극점 %B ${cand.bbPeakPctB ?? '-'}% < 90% 및 직전 고/저점 스윕 없음`);
       continue;
     }
 
     // 규칙 4: 퀀트 볼밴 %B 휩쏘 판별 (연속 %B>=90% 3봉 이하 + 현재 %B < 80% 복귀 + 꼬리/반전 캔들 + 검증된 되돌림 구간)
     if ((cand.bbConsec90Bars || 0) > 3) {
-      vetResults.push({
-        symbol: cand.symbol,
-        contract: cand.contract,
-        decision: 'REJECT',
-        failedRule: 4,
-        reason: `규칙 4 차단 (원웨이 밴드타기): 볼밴 %B>=90% 연속 ${cand.bbConsec90Bars}봉 초과 (최대 3봉 이하만 진입)`,
-        candidate: cand
-      });
+      rejectOrTrend(4, `규칙 4 차단 (원웨이 밴드타기): 볼밴 %B>=90% 연속 ${cand.bbConsec90Bars}봉 초과 (최대 3봉 이하만 진입)`);
       continue;
     }
     if ((cand.bbCurrentPctB ?? 50) >= 80) {
-      vetResults.push({
-        symbol: cand.symbol,
-        contract: cand.contract,
-        decision: 'REJECT',
-        failedRule: 4,
-        reason: `규칙 4 대기 (%B 80% 복귀 미확인): 현재 %B ${cand.bbCurrentPctB}% >= 80% (밴드 80% 안쪽 복귀 시 진입)`,
-        candidate: cand
-      });
+      rejectOrTrend(4, `규칙 4 대기 (%B 80% 복귀 미확인): 현재 %B ${cand.bbCurrentPctB}% >= 80% (밴드 80% 안쪽 복귀 시 진입)`);
       continue;
     }
     if (cand.wickReversalPct < cand.minWickPct || !cand.barReject) {
-      vetResults.push({
-        symbol: cand.symbol,
-        contract: cand.contract,
-        decision: 'REJECT',
-        failedRule: 4,
-        reason: `규칙 4 대기 (반전 꼬리/캔들 미확인): 극점($${cand.extremePriceUsd}) 대비 꼬리 ${cand.wickReversalPct}% (기준 ${cand.minWickPct}% · 반전 ${cand.barReject ? 'OK' : '대기'})`,
-        candidate: cand
-      });
+      rejectOrTrend(4, `규칙 4 대기 (반전 꼬리/캔들 미확인): 극점($${cand.extremePriceUsd}) 대비 꼬리 ${cand.wickReversalPct}% (기준 ${cand.minWickPct}% · 반전 ${cand.barReject ? 'OK' : '대기'})`);
       continue;
     }
     const minRet = cand.minRetRatio ?? 0.20;
     const maxRet = cand.maxRetRatio ?? 0.80;
     if ((cand.retracedRatio ?? 0) < minRet || (cand.retracedRatio ?? 1) > maxRet) {
-      vetResults.push({
-        symbol: cand.symbol,
-        contract: cand.contract,
-        decision: 'REJECT',
-        failedRule: 4,
-        reason: `규칙 4 대기/차단 (되돌림 구간 외): 현재 변동의 ${((cand.retracedRatio || 0) * 100).toFixed(0)}% 되돌림 (목표 ${(minRet * 100).toFixed(0)}% ~ ${(maxRet * 100).toFixed(0)}% 구간에서만 진입)`,
-        candidate: cand
-      });
+      rejectOrTrend(4, `규칙 4 대기/차단 (되돌림 구간 외): 현재 변동의 ${((cand.retracedRatio || 0) * 100).toFixed(0)}% 되돌림 (목표 ${(minRet * 100).toFixed(0)}% ~ ${(maxRet * 100).toFixed(0)}% 구간에서만 진입)`);
       continue;
     }
 
@@ -1100,62 +1394,23 @@ async function runVetAgent(candidates, config) {
       const ruleReason = !isSlSideValid
         ? `규칙 5 탈락 (SL/TP 방향 역전): 진입 $${cand.priceUsd} 대비 SL $${cand.stopPriceUsd} / TP2 $${cand.tp2PriceUsd} 설정 불일치`
         : `규칙 5 탈락 (손익비 미달): TP2 손익비 1:${cand.rrRatio} / TP1 손익비 1:${cand.tp1RrRatio ?? 0} (< 최소 TP2 1:1.30, TP1 1:1.10)`;
-      vetResults.push({
-        symbol: cand.symbol,
-        contract: cand.contract,
-        decision: 'REJECT',
-        failedRule: 5,
-        reason: ruleReason,
-        candidate: cand
-      });
+      rejectOrTrend(5, ruleReason);
       continue;
     }
 
-    // 규칙 7: 상승장·하락장 대칭 HTF 추세 레짐 방어 (기본값: 변동성적응 — ±3 극단 원웨이 차단, ±2 35%, ±1 65%)
-    const activeDefenseMode = normalizeDefenseMode(config?.defenseMode || cand.htfRegime?.mode || 'adaptive');
-    const htfScore = Number(cand.htfRegime?.score ?? 0);
-    const defEval = evaluateDefenseMultiplier(htfScore, cand.direction, activeDefenseMode);
-    if (cand.htfRegime) {
-      cand.htfRegime = {
-        ...cand.htfRegime,
-        mode: defEval.mode,
-        counterSeverity: defEval.counterSeverity,
-        isAligned: defEval.isAligned,
-        sizeMultiplier: defEval.sizeMultiplier,
-        blocked: defEval.blocked
-      };
-    } else {
-      cand.htfRegime = {
-        ok: false,
-        score: htfScore,
-        regimeName: '박스/중립',
-        mode: defEval.mode,
-        counterSeverity: defEval.counterSeverity,
-        isAligned: defEval.isAligned,
-        sizeMultiplier: defEval.sizeMultiplier,
-        blocked: defEval.blocked
-      };
-    }
-
-    if (defEval.blocked || defEval.sizeMultiplier <= 0) {
-      const modeMeta = DEFENSE_MODES[defEval.mode] || DEFENSE_MODES.adaptive;
+    // 규칙 7: 상승장·하락장 대칭 HTF 추세 레짐 방어 (Pro-4 기본값: 밸런스 — ±2~3 역추세 차단, ±1 50% 반비중)
+    if (defEvalPre.blocked || defEvalPre.sizeMultiplier <= 0) {
+      const modeMeta = DEFENSE_MODES[defEvalPre.mode] || DEFENSE_MODES.balanced;
       const sideLabel = cand.direction === 'LONG' ? '하락장 역추세 LONG' : '상승장 역추세 SHORT';
-      const scStr = htfScore > 0 ? `+${htfScore}` : `${htfScore}`;
-      vetResults.push({
-        symbol: cand.symbol,
-        contract: cand.contract,
-        decision: 'REJECT',
-        failedRule: 7,
-        reason: `규칙 7 차단 (${modeMeta.shortLabel} 방어 · ${sideLabel}): HTF 레짐 ${cand.htfRegime.regimeName}(${scStr} · 1H ${cand.htfRegime.ema1hDir || '-'} · 1D EMA20 대비 ${cand.htfRegime.dVsE20Pct ?? 0}%) 구간에서 역추세 진입 차단`,
-        candidate: cand
-      });
+      const scStr = htfScorePre > 0 ? `+${htfScorePre}` : `${htfScorePre}`;
+      rejectOrTrend(7, `규칙 7 차단 (${modeMeta.shortLabel} 방어 · ${sideLabel}): HTF 레짐 ${cand.htfRegime.regimeName}(${scStr} · ADX ${cand.htfRegime.adx1h ?? 0} · 1D EMA20 대비 ${cand.htfRegime.dVsE20Pct ?? 0}%) 구간에서 역추세 진입 차단`);
       continue;
     }
 
-    const sizeMultPct = Math.round(defEval.sizeMultiplier * 100);
+    const sizeMultPct = Math.round(defEvalPre.sizeMultiplier * 100);
     const regimeTag = sizeMultPct < 100
-      ? ` [${DEFENSE_MODES[defEval.mode]?.shortLabel || '방어'} ${sizeMultPct}% 비중 · HTF ${htfScore > 0 ? '+' : ''}${htfScore}]`
-      : (defEval.isAligned ? ` [순추세 100% · HTF ${htfScore > 0 ? '+' : ''}${htfScore}]` : ` [박스/중립 100%]`);
+      ? ` [${DEFENSE_MODES[defEvalPre.mode]?.shortLabel || '방어'} ${sizeMultPct}% 비중 · HTF ${htfScorePre > 0 ? '+' : ''}${htfScorePre}]`
+      : (defEvalPre.isAligned ? ` [순추세 100% · HTF ${htfScorePre > 0 ? '+' : ''}${htfScorePre}]` : ` [박스/중립 100%]`);
 
     const decision = 'PASS';
     vetResults.push({
@@ -1163,6 +1418,7 @@ async function runVetAgent(candidates, config) {
       contract: cand.contract,
       decision,
       failedRule: null,
+      strategyType: 'STOPHUNT',
       reason: `[Variational 스탑헌팅 포착 -> ${dirLabel}]${regimeTag} 90분 ${moveSign}(±${cand.minHuntPct}%~±${cand.maxHuntPct}%) + %B ${cand.bbCurrentPctB}% 복귀 + 꼬리 ${cand.wickReversalPct}%(되돌림 ${((cand.retracedRatio || 0) * 100).toFixed(0)}%) | 진입 $${cand.priceUsd} -> TP1 $${cand.tp1PriceUsd}(1:${cand.tp1RrRatio}) / TP2 $${cand.tp2PriceUsd}(1:${cand.rrRatio}) / SL $${cand.stopPriceUsd}`,
       candidate: cand
     });
@@ -1243,7 +1499,8 @@ function runSizeAgent(item, portfolio, config, customCapPct = null) {
 
 function runFillsAgent(candidate, sizeResult) {
   const dollars = Number(sizeResult.dollars || 0);
-  const leverage = 30; // 30배 레버리지 고정 적용!
+  const strategyType = candidate.strategyType || 'STOPHUNT';
+  const leverage = Math.max(5, Math.min(30, Math.round(Number(candidate.leverage || 30))));
   const notionalUsd = Number((dollars * leverage).toFixed(2));
   // Variational DEX 호가 스프레드 반영 + 최소 네트워크/집행 비용 $0.25
   const feeRate = 0.0002;
@@ -1268,10 +1525,11 @@ function runFillsAgent(candidate, sizeResult) {
     bot: 'FILLS',
     desk: 'memecoin',
     isStopHunt: true,
+    strategyType,
     leverage,
     notionalUsd,
     status: 'FILLED_PAPER',
-    id: `pos_sh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    id: `${strategyType === 'TREND_PB' ? 'pos_tp' : 'pos_sh'}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     symbol: candidate.symbol,
     name: candidate.name,
     tier: candidate.tier || '메이저 선물',
@@ -1286,7 +1544,8 @@ function runFillsAgent(candidate, sizeResult) {
     tp2PriceUsd: candidate.tpCapPriceUsd || candidate.tp2PriceUsd || (direction === 'SHORT' ? Number((entryPriceUsd * 0.985).toFixed(4)) : Number((entryPriceUsd * 1.015).toFixed(4))),
     structTp2PriceUsd: candidate.tp2PriceUsd || (direction === 'SHORT' ? Number((entryPriceUsd * 0.985).toFixed(4)) : Number((entryPriceUsd * 1.015).toFixed(4))),
     tpCapPriceUsd: candidate.tpCapPriceUsd || candidate.tp2PriceUsd || (direction === 'SHORT' ? Number((entryPriceUsd * 0.975).toFixed(4)) : Number((entryPriceUsd * 1.025).toFixed(4))),
-    trailingDistR: Number(candidate.trailingDistR || 0.45),
+    trailingDistR: Number(candidate.trailingDistR || (strategyType === 'TREND_PB' ? 0.55 : 0.45)),
+    baseLockR: Number(candidate.baseLockR || (strategyType === 'TREND_PB' ? 1.25 : 1.05)),
     bestPriceUsd: entryPriceUsd,
     trailingStopPriceUsd: null,
     stopPriceUsd: candidate.stopPriceUsd || (direction === 'SHORT' ? Number((entryPriceUsd * 1.006).toFixed(4)) : Number((entryPriceUsd * 0.994).toFixed(4))),
@@ -1300,8 +1559,9 @@ function runFillsAgent(candidate, sizeResult) {
     dollars,
     sizeMultiplier: Number(sizeResult.sizeMultiplier ?? candidate.htfRegime?.sizeMultiplier ?? 1.0),
     htfScore: Number(candidate.htfRegime?.score ?? 0),
+    adx1h: Number(candidate.htfRegime?.adx1h ?? 0),
     htfRegimeName: candidate.htfRegime?.regimeName || '박스/중립',
-    defenseMode: candidate.htfRegime?.mode || 'adaptive',
+    defenseMode: candidate.htfRegime?.mode || 'balanced',
     feeUsd,
     effectiveFeePct,
     estimatedSlippagePct: 0.03,
@@ -1364,13 +1624,14 @@ async function checkContractRiskLive(contractOrSymbol, posObj = null) {
   let reason = `[${dir} ${lev}x] 스탑헌팅 출발점($${tp2P}) 회귀 대기 중 (${lev}x ROE ${pnlPct >= 0 ? '+' : ''}${pnlPct}%)`;
 
   const riskUnit = Math.abs(entryP - stopP);
+  const baseLockR = Number(posObj.baseLockR || (posObj.strategyType === 'TREND_PB' ? 1.25 : 1.05));
   const baseLockPrice = dir === 'SHORT'
-    ? (entryP - riskUnit * 1.05)
-    : (entryP + riskUnit * 1.05);
+    ? (entryP - riskUnit * baseLockR)
+    : (entryP + riskUnit * baseLockR);
   const minProfitPrice = dir === 'SHORT'
     ? (entryP - riskUnit * 0.25)
     : (entryP + riskUnit * 0.25);
-  const trailDistR = Number(posObj.trailingDistR || 0.45);
+  const trailDistR = Number(posObj.trailingDistR || (posObj.strategyType === 'TREND_PB' ? 0.55 : 0.45));
   const tpCapP = Number(posObj.tpCapPriceUsd || tp2P || entryP);
   const posAgeMs = posObj?.openedAt ? (Date.now() - new Date(posObj.openedAt).getTime()) : 60000;
   const canLatchTp1 = !Number.isFinite(posAgeMs) || posAgeMs >= 45000;
@@ -1917,6 +2178,7 @@ module.exports = {
   normalizeDefenseMode,
   evaluateDefenseMultiplier,
   fetchHtfTrendRegime,
+  analyzeTrendPullbackCandidate,
   getStopHuntSessionInfo,
   analyzeStopHuntCandidate,
   RWA_SECTORS,

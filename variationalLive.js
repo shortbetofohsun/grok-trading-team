@@ -577,10 +577,11 @@ async function executeLiveStopHuntEntry(cand, overrideMarginUsd = undefined) {
   if (!safety.ok) throw new Error(safety.error);
 
   const inst = getVariationalInstrument(cand.contract || cand.symbol);
+  const targetLev = Math.max(5, Math.min(30, Math.round(Number(cand.leverage || 30))));
   try {
     await curlVariationalRequest('POST', '/settlement_pools/set_leverage', {
       asset: inst.underlying,
-      leverage: '30'
+      leverage: String(targetLev)
     });
   } catch {}
 
@@ -593,7 +594,7 @@ async function executeLiveStopHuntEntry(cand, overrideMarginUsd = undefined) {
     Number(overrideMarginUsd || liveState.orderMarginUsd || 30),
     availBalance * 0.9
   ));
-  const notionalUsd = Number((marginUsd * 30).toFixed(2));
+  const notionalUsd = Number((marginUsd * targetLev).toFixed(2));
   const side = cand.direction === 'LONG' ? 'buy' : 'sell';
 
   const { quote, finalQty, refPrice } = await prepareExactQuoteForNotional(
@@ -625,6 +626,7 @@ async function executeLiveStopHuntEntry(cand, overrideMarginUsd = undefined) {
 
   return {
     ok: true,
+    leverage: targetLev,
     rfqId: ackRes.data.rfq_id,
     qty: Number(finalQty),
     entryPriceUsd: refPrice,

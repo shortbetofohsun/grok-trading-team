@@ -249,7 +249,8 @@ async function executeSignalInBg(signal, snapshot, cfg) {
     const side = String(signal.direction || '').toUpperCase() === 'SHORT' ? 'sell' : 'buy';
     const targetLeverage = Math.max(1, Math.min(50, Math.round(Number(signal.leverage || 30))));
     let appliedLeverage = targetLeverage;
-    for (const tryLev of Array.from(new Set([targetLeverage, 30, 25, 20, 15, 10]))) {
+    const levCandidates = Array.from(new Set([targetLeverage, ...[30, 25, 20, 15, 10, 5].filter((v) => v <= targetLeverage)]));
+    for (const tryLev of levCandidates) {
       try {
         await bgVarApi('/api/settlement_pools/set_leverage', { method: 'POST', body: { asset: inst.underlying, leverage: String(tryLev) } });
         appliedLeverage = tryLev;

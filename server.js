@@ -188,7 +188,8 @@ function getDefaultState() {
       maxSlippageBps: 100
     },
     defense: {
-      mode: 'adaptive',
+      mode: 'balanced',
+      trendEngineEnabled: true,
       circuitBreakerEnabled: true,
       circuitBreakerSlCount: 2,
       circuitBreakerWindowMin: 240,
@@ -290,6 +291,7 @@ if (fs.existsSync(STATE_FILE)) {
           ...def.defense,
           ...(loaded.defense || {}),
           mode: normalizeDefenseMode(loaded.defense?.mode || def.defense.mode),
+          trendEngineEnabled: loaded.defense?.trendEngineEnabled !== undefined ? Boolean(loaded.defense.trendEngineEnabled) : def.defense.trendEngineEnabled,
           circuitBreakerEnabled: loaded.defense?.circuitBreakerEnabled !== undefined ? Boolean(loaded.defense.circuitBreakerEnabled) : def.defense.circuitBreakerEnabled,
           circuitBreakerSlCount: Math.max(1, Number(loaded.defense?.circuitBreakerSlCount || def.defense.circuitBreakerSlCount)),
           circuitBreakerWindowMin: Math.max(30, Number(loaded.defense?.circuitBreakerWindowMin || def.defense.circuitBreakerWindowMin)),
@@ -764,7 +766,8 @@ function normalizeStopHuntTicker(sym) {
 
 function getDefenseConfig() {
   const def = {
-    mode: 'adaptive',
+    mode: 'balanced',
+    trendEngineEnabled: true,
     circuitBreakerEnabled: true,
     circuitBreakerSlCount: 2,
     circuitBreakerWindowMin: 240,
@@ -774,6 +777,7 @@ function getDefenseConfig() {
   const cur = state.defense || {};
   return {
     mode: normalizeDefenseMode(cur.mode || def.mode),
+    trendEngineEnabled: cur.trendEngineEnabled !== undefined ? Boolean(cur.trendEngineEnabled) : def.trendEngineEnabled,
     circuitBreakerEnabled: cur.circuitBreakerEnabled !== undefined ? Boolean(cur.circuitBreakerEnabled) : def.circuitBreakerEnabled,
     circuitBreakerSlCount: Math.max(1, Number(cur.circuitBreakerSlCount || def.circuitBreakerSlCount)),
     circuitBreakerWindowMin: Math.max(30, Number(cur.circuitBreakerWindowMin || def.circuitBreakerWindowMin)),
@@ -846,7 +850,7 @@ function getDefenseRuntimeStatus(desk = state.desks?.memecoin, venuePositions = 
 
   return {
     config: cfg,
-    modeMeta: DEFENSE_MODES[cfg.mode] || DEFENSE_MODES.adaptive,
+    modeMeta: DEFENSE_MODES[cfg.mode] || DEFENSE_MODES.balanced,
     modes: DEFENSE_MODES,
     circuit: {
       LONG: evalCircuit('LONG'),
@@ -871,7 +875,7 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
     desk.stats.scans += 1;
 
     const defenseCfg = getDefenseConfig();
-    const scanConfig = { ...state.config, defenseMode: defenseCfg.mode };
+    const scanConfig = { ...state.config, defenseMode: defenseCfg.mode, trendEngineEnabled: defenseCfg.trendEngineEnabled };
     const scanOut = await runScanAgent(scanConfig, 'READY');
     const vetOut = await runVetAgent(scanOut.candidates, scanConfig);
 
@@ -885,8 +889,8 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
       ? `주말 휴장 가드 작동 중 (${scanOut.sessionInfo.nyTimeStr})`
       : `${scanOut.sessionInfo?.sessionLabel || '평일 감시'} (${scanOut.sessionInfo?.nyTimeStr || ''})`;
 
-    const modeMeta = DEFENSE_MODES[defenseCfg.mode] || DEFENSE_MODES.adaptive;
-    addLog('SCAN', `[${triggerSource}] 7대 선물 스캔 완료 — 타점 통과 ${vetOut.passedCount}건 / 대기 ${vetOut.rejectedCount}건 | 방어:${modeMeta.shortLabel} | ${sessionStr}`);
+    const modeMeta = DEFENSE_MODES[defenseCfg.mode] || DEFENSE_MODES.balanced;
+    addLog('SCAN', `[${triggerSource}] 7대 선물 스캔 완료 — 타점 통과 ${vetOut.passedCount}건 / 대기 ${vetOut.rejectedCount}건 | 방어:${modeMeta.shortLabel}${defenseCfg.trendEngineEnabled ? '+추세A+' : ''} | ${sessionStr}`);
 
     const maxSlots = Math.max(1, Number(state.liveBridge?.maxSlots || MAX_STOPHUNT_SLOTS));
     const prioritizedPassed = [...vetOut.passed].sort((a, b) => {
@@ -937,16 +941,19 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
           continue;
         }
       }
-      // 5) 동일 종목 직전 청산이 손절(SL)인 경우 60분간 재진입 쿨다운 (원웨이 장세 연속 손절 루프 차단)
+      // 5) 동일 종목 직전 청산이 손절(SL)인 경우 쿨다운 (스탑헌팅 60분 / 정배 추세눌림 A+ 120분)
+      const isTrendPb = c.strategyType === 'TREND_PB';
+      const slCooldownMs = (isTrendPb ? 120 : 60) * 60 * 1000;
       const recentSlForSymbol = (desk.closedPositions || []).find(
-        p => p.symbol === c.symbol && Number(p.pnlUsd) < 0 && p.closedAt && (Date.now() - new Date(p.closedAt).getTime() < 60 * 60 * 1000)
+        p => p.symbol === c.symbol && Number(p.pnlUsd) < 0 && p.closedAt && (Date.now() - new Date(p.closedAt).getTime() < slCooldownMs)
       );
       if (recentSlForSymbol) {
-        console.log(`[StopHunt Cooldown] ${c.symbol} 직전 손절 후 60분 쿨다운 중 — 재진입 스킵`);
+        console.log(`[Cooldown] ${c.symbol} 직전 손절 후 ${isTrendPb ? 120 : 60}분 쿨다운 중 — 재진입 스킵`);
         continue;
       }
       const sizeMult = Math.max(0.2, Math.min(1.0, Number(c.htfRegime?.sizeMultiplier ?? 1.0)));
-      const capPct = 1 / 3; // 계좌 1/3 기본 슬롯 × HTF 변동성적응 비중 계수(runSizeAgent 내부 반영)
+      const targetLev = Math.max(5, Math.min(30, Math.round(Number(c.leverage || 30))));
+      const capPct = 1 / 3; // 계좌 1/3 기본 슬롯 × HTF 방어 비중 계수(runSizeAgent 내부 반영)
       const sizeRes = runSizeAgent(passedItem, desk.portfolio, state.config, capPct);
 
       if (sizeRes.dollars > 0) {
@@ -976,7 +983,8 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
                     type: 'ENTRY',
                     symbol: c.symbol,
                     direction: c.direction,
-                    leverage: 30,
+                    strategyType: c.strategyType || 'STOPHUNT',
+                    leverage: targetLev,
                     marginUsd: liveSlotMargin,
                     sizeMultiplier: sizeMult,
                     entryPriceUsd: Number(c.priceUsd || 0),
@@ -1006,7 +1014,7 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
           const fillRes = runFillsAgent(c, effSizeRes);
           if (fillRes.status === 'FILLED_PAPER') {
             if (liveExec) {
-              const levUsed = Number(liveExec.leverage || fillRes.leverage || 30);
+              const levUsed = Number(liveExec.leverage || fillRes.leverage || targetLev);
               fillRes.leverage = levUsed;
               fillRes.isLiveOrder = true;
               fillRes.rfqId = liveExec.rfqId;
@@ -1014,19 +1022,22 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
               fillRes.currentPriceUsd = liveExec.entryPriceUsd;
               fillRes.quantity = liveExec.qty;
               fillRes.notionalUsd = liveExec.notionalUsd;
-              // 실제 RFQ 체결가 기준으로 TP1(+1.15R 고정), 3.5R TP 상한, 0.45R 트레일링 초기값 정밀 재동기화
+              // 실제 RFQ 체결가 기준으로 엔진별 TP1 / TP Cap / 트레일링 정밀 재동기화
               const execP = Number(liveExec.entryPriceUsd || fillRes.entryPriceUsd);
               const slP = Number(fillRes.stopPriceUsd);
               const actualRisk = fillRes.direction === 'SHORT' ? (slP - execP) : (execP - slP);
+              const tp1R = isTrendPb ? 1.35 : 1.15;
+              const tpCapR = isTrendPb ? 4.5 : 3.5;
               fillRes.bestPriceUsd = execP;
-              fillRes.trailingDistR = 0.45;
+              fillRes.trailingDistR = isTrendPb ? 0.55 : 0.45;
+              fillRes.baseLockR = isTrendPb ? 1.25 : 1.05;
               fillRes.trailingStopPriceUsd = null;
               if (actualRisk > 0) {
                 const prec = execP >= 1000 ? 2 : execP >= 10 ? 3 : execP >= 1 ? 4 : 5;
-                const rawTp1 = fillRes.direction === 'SHORT' ? (execP - actualRisk * 1.15) : (execP + actualRisk * 1.15);
+                const rawTp1 = fillRes.direction === 'SHORT' ? (execP - actualRisk * tp1R) : (execP + actualRisk * tp1R);
                 const rawTpCap = fillRes.direction === 'SHORT'
-                  ? Math.max(execP * 0.5, execP - actualRisk * 3.5)
-                  : (execP + actualRisk * 3.5);
+                  ? Math.max(execP * 0.5, execP - actualRisk * tpCapR)
+                  : (execP + actualRisk * tpCapR);
                 fillRes.tp1PriceUsd = Number(rawTp1.toFixed(prec));
                 fillRes.tpCapPriceUsd = Number(rawTpCap.toFixed(prec));
                 fillRes.tp2PriceUsd = fillRes.tpCapPriceUsd;
@@ -1037,7 +1048,7 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
                 }
               }
             }
-            const levUsed = Number(fillRes.leverage || 30);
+            const levUsed = Number(fillRes.leverage || targetLev);
             desk.portfolio.cashUsd = Number((desk.portfolio.cashUsd - fillRes.dollars).toFixed(2));
             desk.portfolio.totalCapitalEverDeployedUsd = Number((desk.portfolio.totalCapitalEverDeployedUsd + fillRes.dollars).toFixed(2));
             desk.openPositions.push(fillRes);
@@ -1045,6 +1056,7 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
 
             const isShort = fillRes.direction === 'SHORT';
             const modeTag = fillRes.isLiveOrder ? '[실전 LIVE 체결] ' : '';
+            const engineName = isTrendPb ? '정배 추세눌림 A+' : '스탑헌팅';
             const actionKo = fillRes.isLiveOrder
               ? (isShort ? `실전 매도 (SHORT ${levUsed}x)` : `실전 매수 (LONG ${levUsed}x)`)
               : (isShort ? `모의 매도 (SHORT ${levUsed}x)` : `모의 매수 (LONG ${levUsed}x)`);
@@ -1052,21 +1064,26 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
             const multPct = Math.round(sizeMult * 100);
             const htfSc = Number(c.htfRegime?.score || 0);
             const htfScTxt = `${htfSc > 0 ? '+' : ''}${htfSc}`;
-            const defenseLine = `• <b>추세 방어 (${modeMeta.shortLabel}):</b> ${c.htfRegime?.regimeName || '박스/중립'}(${htfScTxt}) → 증거금 <b>${multPct}%</b> 적용`;
+            const adxVal = Number(c.htfRegime?.adx1h || 0);
+            const defenseLine = isTrendPb
+              ? `• <b>듀얼 Pro-4 엔진:</b> <b>정배 추세눌림 A+</b> (HTF ${htfScTxt} · 1H ADX ${adxVal} · 리스크고정 ${levUsed}x 자동레버리지)`
+              : `• <b>듀얼 Pro-4 방어 (${modeMeta.shortLabel}):</b> ${c.htfRegime?.regimeName || '박스/중립'}(${htfScTxt} · ADX ${adxVal}) → 증거금 <b>${multPct}%</b> 적용`;
+            const setupLine = isTrendPb
+              ? `• <b>진입 근거:</b> 15m EMA20 눌림목 반전 확정 (RSI ${c.trendPullback?.rsi ?? '-'} · SL폭 ${c.trendPullback?.stopDistPct ?? '-'}%)`
+              : `• <b>확정 스탑헌팅 구간:</b> ±${fillRes.minHuntPct}% ~ ±${fillRes.maxHuntPct}% (현재 90분 ${fillRes.huntMovePct >= 0 ? '+' : ''}${fillRes.huntMovePct}% + 꼬리 ${fillRes.wickReversalPct}%)`;
             const fillHtml = [
-              `<b>${modeTag}[Variational ${levUsed}x 스탑헌팅 포착 — $${fillRes.symbol} ${actionKo} 진입]</b>`,
+              `<b>${modeTag}[Variational ${levUsed}x ${engineName} 포착 — $${fillRes.symbol} ${actionKo} 진입]</b>`,
               ``,
               `• <b>종목:</b> $${fillRes.symbol} (${fillRes.name})`,
-              `• <b>확정 스탑헌팅 구간:</b> ±${fillRes.minHuntPct}% ~ ±${fillRes.maxHuntPct}% (현재 90분 ${fillRes.huntMovePct >= 0 ? '+' : ''}${fillRes.huntMovePct}% + 꼬리 ${fillRes.wickReversalPct}%)`,
+              setupLine,
               defenseLine,
-              `• <b>백테스트 검증:</b> 60일 승률 ${fillRes.btWinRate || 64.7}% (${fillRes.btPnl10x || '+47.3%'})`,
               `• <b>진입 가격(호가):</b> $${fillRes.entryPriceUsd} (증거금 $${fillRes.dollars}[${multPct}%] × ${levUsed}배 = $${Number(fillRes.notionalUsd).toFixed(2)} · 손익비 1:${fillRes.rrRatio})${rfqLine}`,
-              `• <b>익절 목표가:</b> 1차(TP1) $${fillRes.tp1PriceUsd} / 2차(TP2) $${fillRes.tp2PriceUsd}`,
+              `• <b>익절 목표가:</b> 1차(TP1) $${fillRes.tp1PriceUsd} / 상한(TP2) $${fillRes.tp2PriceUsd} (트레일링 ${fillRes.trailingDistR}R)`,
               `• <b>손절 방어선(SL):</b> $${fillRes.stopPriceUsd}`,
               perf.footerHtml
             ].join('\n');
 
-            addLog('ENTRY', `${modeTag}[스탑헌팅 진입 · ${modeMeta.shortLabel} ${multPct}%] $${fillRes.symbol} ${actionKo} @ $${fillRes.entryPriceUsd} (증거금 $${fillRes.dollars}×${levUsed}x · HTF ${htfScTxt} · 변동 ${fillRes.huntMovePct >= 0 ? '+' : ''}${fillRes.huntMovePct}%) | TP2 $${fillRes.tp2PriceUsd} / SL $${fillRes.stopPriceUsd} | ${perf.footerPlain}`);
+            addLog('ENTRY', `${modeTag}[${engineName} 진입 · ${modeMeta.shortLabel} ${multPct}%] $${fillRes.symbol} ${actionKo} @ $${fillRes.entryPriceUsd} (증거금 $${fillRes.dollars}×${levUsed}x · HTF ${htfScTxt} · ADX ${adxVal}) | TP2 $${fillRes.tp2PriceUsd} / SL $${fillRes.stopPriceUsd} | ${perf.footerPlain}`);
             const tgOut = await sendTelegramNotification(fillHtml, true);
             recordStopHuntTelegramLog(fillRes.symbol, actionKo, fillRes.entryPriceUsd, fillRes.tp2PriceUsd, isShort ? 'lte' : 'gte', tgOut.ok);
           }
@@ -1643,10 +1660,11 @@ async function pollVariationalPriceAlerts() {
         const stopP = Number(pos.stopPriceUsd || pos.entryPriceUsd);
         const entryP = Number(pos.entryPriceUsd || curP);
         const riskUnit = Math.abs(entryP - stopP);
-        const trailDistR = Number(pos.trailingDistR || 0.45);
+        const trailDistR = Number(pos.trailingDistR || (pos.strategyType === 'TREND_PB' ? 0.55 : 0.45));
+        const baseLockR = Number(pos.baseLockR || (pos.strategyType === 'TREND_PB' ? 1.25 : 1.05));
         const baseLockPrice = isShort
-          ? (entryP - riskUnit * 1.05)
-          : (entryP + riskUnit * 1.05);
+          ? (entryP - riskUnit * baseLockR)
+          : (entryP + riskUnit * baseLockR);
         const minProfitPrice = isShort
           ? (entryP - riskUnit * 0.25)
           : (entryP + riskUnit * 0.25);
@@ -1885,14 +1903,19 @@ async function pollVariationalPriceAlerts() {
 setInterval(pollVariationalPriceAlerts, 3000);
 setTimeout(pollVariationalPriceAlerts, 500);
 
-// 미장 개장 전후(07:30~10:30 ET) & 한국장 개장(08:45~10:15 KST, EWY 전용) 1분 주기 정밀 타점 감시 루프
+// 미장/한국장 킬존(1분 주기) & 런던/미장 활성 추세장(3분 주기 · 정배 추세눌림 A+ 15분 마감봉 포착) 자동 스캔 루프
+let activeScanTick = 0;
 setInterval(async () => {
   try {
+    activeScanTick += 1;
     const sInfo = getStopHuntSessionInfo();
+    const defCfg = getDefenseConfig();
     const isKillzone = sInfo.isNyPreOpenKillzone || sInfo.isKoreaOpenKillzone;
     if (isKillzone && state.routines.scan15mEnabled) {
       const scanLabel = sInfo.isKoreaOpenKillzone ? '한국장 EWY 킬존 1분 자동스캔' : '미장 킬존 1분 자동스캔';
       await executeStopHuntScan(scanLabel);
+    } else if (!sInfo.isWeekend && sInfo.isActiveHours && defCfg.trendEngineEnabled && state.routines.scan15mEnabled && (activeScanTick % 3 === 0)) {
+      await executeStopHuntScan('런던/미장 추세눌림 A+ 3분 자동스캔');
     }
   } catch {}
 }, 60 * 1000);
@@ -1970,27 +1993,28 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  // 1-1) 상승장·하락장 방어 모드 및 서킷브레이커 설정 변경
+  // 1-1) 듀얼 Pro-4 방어 모드 및 정배 추세눌림 A+ 엔진 설정 변경
   if (pathname === '/api/desk/defense-config' && req.method === 'POST') {
     const body = await parseBody(req);
     const cur = getDefenseConfig();
     const next = {
       ...cur,
       mode: body?.mode !== undefined ? normalizeDefenseMode(body.mode) : cur.mode,
+      trendEngineEnabled: body?.trendEngineEnabled !== undefined ? Boolean(body.trendEngineEnabled) : cur.trendEngineEnabled,
       circuitBreakerEnabled: body?.circuitBreakerEnabled !== undefined ? Boolean(body.circuitBreakerEnabled) : cur.circuitBreakerEnabled,
       maxSameDirSlots: Number(body?.maxSameDirSlots) >= 1 ? Math.min(3, Math.round(Number(body.maxSameDirSlots))) : cur.maxSameDirSlots,
       maxCryptoSameDirSlots: Number(body?.maxCryptoSameDirSlots) >= 1 ? Math.min(3, Math.round(Number(body.maxCryptoSameDirSlots))) : cur.maxCryptoSameDirSlots
     };
     state.defense = next;
-    // 최근 스캔 후보가 있으면 새 방어 모드로 즉시 재평가해 UI에 반영
+    // 최근 스캔 후보가 있으면 새 방어 모드/추세 엔진 설정으로 즉시 재평가해 UI에 반영
     const desk = state.desks?.memecoin;
     if (desk && Array.isArray(desk.lastScanCandidates) && desk.lastScanCandidates.length > 0) {
-      const reVet = await runVetAgent(desk.lastScanCandidates, { ...state.config, defenseMode: next.mode });
+      const reVet = await runVetAgent(desk.lastScanCandidates, { ...state.config, defenseMode: next.mode, trendEngineEnabled: next.trendEngineEnabled });
       desk.lastVetResults = reVet.results;
     }
     saveState();
-    const meta = DEFENSE_MODES[next.mode] || DEFENSE_MODES.adaptive;
-    addLog('INFO', `[추세 방어 모드 변경] ${meta.label} · 서킷브레이커 ${next.circuitBreakerEnabled ? 'ON' : 'OFF'} · 동방향 최대 ${next.maxSameDirSlots}슬롯(크립토 ${next.maxCryptoSameDirSlots}슬롯)`);
+    const meta = DEFENSE_MODES[next.mode] || DEFENSE_MODES.balanced;
+    addLog('INFO', `[듀얼 Pro-4 설정 변경] ${meta.label} · 추세눌림 A+ ${next.trendEngineEnabled ? 'ON' : 'OFF'} · 서킷 ${next.circuitBreakerEnabled ? 'ON' : 'OFF'} · 동방향 최대 ${next.maxSameDirSlots}슬롯(크립토 ${next.maxCryptoSameDirSlots}슬롯)`);
     return sendJson(res, 200, {
       ok: true,
       defenseStatus: getDefenseRuntimeStatus(desk, edgeBridgeRuntime.positions)

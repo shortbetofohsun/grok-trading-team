@@ -275,23 +275,24 @@
           </div>
         </div>
 
-        <!-- 상승장·하락장 3중 방어 엔진 패널 (HTF 레짐 · 서킷브레이커 · 클러스터 캡) -->
+        <!-- 듀얼 Pro-4: 상승장·하락장 방어 + 정배 추세눌림 A+ 엔진 패널 -->
         <div id="defenseControlPanel" class="rounded-xl bg-binanceDark/90 border border-binanceBorder p-3.5 space-y-2.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2">
               <i class="fa-solid fa-shield-virus text-binanceYellow text-xs"></i>
-              <span class="text-xs font-bold text-white">상승장·하락장 방어 엔진</span>
-              <span id="defenseActiveBadge" class="px-2 py-0.5 rounded text-[10px] font-bold mono bg-binanceYellow/20 text-binanceYellow border border-binanceYellow/40">변동성적응 (기본)</span>
+              <span class="text-xs font-bold text-white">듀얼 Pro-4 레짐·방어 엔진</span>
+              <span id="defenseActiveBadge" class="px-2 py-0.5 rounded text-[10px] font-bold mono bg-binanceYellow/20 text-binanceYellow border border-binanceYellow/40">듀얼 Pro-4 밸런스 (기본)</span>
             </div>
             <div class="flex flex-wrap items-center gap-1 text-[10px] font-bold">
-              <button onclick="setDefenseMode('adaptive')" id="defBtn_adaptive" class="px-2.5 py-1 rounded-lg bg-binanceYellow text-black transition">변동성적응</button>
-              <button onclick="setDefenseMode('balanced')" id="defBtn_balanced" class="px-2.5 py-1 rounded-lg bg-binanceCard text-gray-400 hover:text-white border border-binanceBorder transition">밸런스</button>
+              <button onclick="setDefenseMode('balanced')" id="defBtn_balanced" class="px-2.5 py-1 rounded-lg bg-binanceYellow text-black transition">밸런스(Pro-4)</button>
+              <button onclick="setDefenseMode('adaptive')" id="defBtn_adaptive" class="px-2.5 py-1 rounded-lg bg-binanceCard text-gray-400 hover:text-white border border-binanceBorder transition">변동성적응</button>
               <button onclick="setDefenseMode('strict')" id="defBtn_strict" class="px-2.5 py-1 rounded-lg bg-binanceCard text-gray-400 hover:text-white border border-binanceBorder transition">엄격</button>
               <button onclick="setDefenseMode('off')" id="defBtn_off" class="px-2.5 py-1 rounded-lg bg-binanceCard text-gray-400 hover:text-white border border-binanceBorder transition">OFF</button>
+              <button onclick="toggleTrendEngine()" id="btnTrendEngineToggle" class="px-2.5 py-1 rounded-lg bg-sky-500/20 text-sky-300 border border-sky-500/40 hover:bg-sky-500/30 transition">추세눌림 A+: ON</button>
             </div>
           </div>
           <div id="defenseDescText" class="text-[11px] text-gray-400">
-            ±3 극단 원웨이 차단 · ±2 35% · ±1 65% · 순추세/박스 100% (변동성장 수익 보존)
+            ±2~3 역추세 차단 · ±1 50% 반비중 · 강추세(|HTF|>=2 &amp; ADX>=22) 정배 눌림목 A+ 밀고가기
           </div>
           <div class="flex flex-wrap items-center gap-2 text-[10px] mono">
             <span id="circuitLongPill" class="px-2 py-0.5 rounded bg-binanceCard border border-binanceBorder text-binanceGreen">LONG 서킷: 정상 (0/2)</span>
@@ -340,8 +341,8 @@
               <div class="text-gray-400">Variational 실시간 호가로 3초마다 TP1/TP2 및 SL 도달 여부를 감시하여 체결 즉시 텔레그램 알림과 하단 스탑헌팅 최종수익률을 전송합니다.</div>
             </div>
             <div class="p-3 rounded-xl bg-binanceDark border border-binanceBorder sm:col-span-2">
-              <div class="font-bold text-binanceYellow mb-1">3. 상승장·하락장 3중 변동성적응 방어 (기본값)</div>
-              <div class="text-gray-400">1H EMA20/50 + 일봉 20EMA + 4H 기울기(-3~+3)로 장세를 판별합니다. 변동성장의 수익 기회를 살리기 위해 극단 원웨이(±3)만 차단하고, 강한 역추세(±2)는 35% · 완만 역추세(±1)는 65% · 순추세/박스는 100%로 비중 차등 진입합니다. 추가로 4시간 동방향 2연손절 서킷브레이커와 크립토 동방향 1슬롯 몰빵 캡이 작동합니다.</div>
+              <div class="font-bold text-binanceYellow mb-1">3. 듀얼 Pro-4 레짐 스위칭 (밸런스 스탑헌팅 + 정배 추세눌림 A+)</div>
+              <div class="text-gray-400">1H EMA20/50 + 일봉 20EMA + 4H 기울기(-3~+3) + 1H ADX(14)로 장세를 판별합니다. 변동성/박스장에서는 기존 스탑헌팅(±1 역추세 50% 반비중 · ±2~3 역추세 완전차단)이 작동하고, 강한 정배 추세장(|HTF|>=2 &amp; ADX>=22)에서는 15분 마감봉 EMA20 눌림목 반전 A+ 엔진이 리스크고정 자동 레버리지(5~20x · TP1 1.35R / 트레일 0.55R / 상한 4.5R)로 정배 방향을 밀고 갑니다.</div>
             </div>
           </div>
           <div class="overflow-x-auto rounded-xl border border-binanceBorder bg-binanceDark">
@@ -1539,9 +1540,11 @@
             const pass = r.decision === 'PASS' || r.decision === 'PASS_PARTIAL';
             const isShort = c.direction === 'SHORT';
             const moveVal = c.huntMovePct ?? 0;
+            const isTrendPb = r.strategyType === 'TREND_PB' || c.strategyType === 'TREND_PB';
             let shortReason = '변동폭 대기';
             if (c.isWeekend) shortReason = '주말 작동 중지';
-            else if (pass) shortReason = '타점 포착 (진입)';
+            else if (pass && isTrendPb) shortReason = `정배 추세눌림 A+ 진입 (${c.leverage || 15}x)`;
+            else if (pass) shortReason = '스탑헌팅 포착 (진입)';
             else if (r.failedRule === 6) shortReason = `킬존 대기 (07:30~10:30 ET)`;
             else if (r.failedRule === 1) shortReason = `구간 미달 (<±${c.minHuntPct}%)`;
             else if (r.failedRule === 2) shortReason = `구간 상한 초과 (>±${c.maxHuntPct}%)`;
@@ -1557,13 +1560,18 @@
             const htf = c.htfRegime || {};
             const htfSc = Number(htf.score || 0);
             const htfScStr = `${htfSc > 0 ? '+' : ''}${htfSc}`;
+            const adxVal = Number(htf.adx1h || 0);
             const multPct = Math.round(Number(htf.sizeMultiplier ?? 1) * 100);
-            const htfColor = htf.blocked
-              ? 'text-binanceRed'
-              : (multPct < 100 ? 'text-amber-400' : (htf.isAligned ? 'text-binanceGreen' : 'text-gray-400'));
-            const htfTag = htf.blocked
-              ? `HTF ${htfScStr} · 차단`
-              : `HTF ${htfScStr} · 비중 ${multPct}%`;
+            const htfColor = isTrendPb
+              ? 'text-sky-300'
+              : (htf.blocked ? 'text-binanceRed' : (multPct < 100 ? 'text-amber-400' : (htf.isAligned ? 'text-binanceGreen' : 'text-gray-400')));
+            const htfTag = isTrendPb
+              ? `추세A+ · HTF ${htfScStr} · ADX ${adxVal}`
+              : (htf.blocked ? `HTF ${htfScStr} · ADX ${adxVal} · 차단` : `HTF ${htfScStr} · ADX ${adxVal} · ${multPct}%`);
+            const tpInfo = c.trendPullback || {};
+            const tpSubBadge = (!pass && tpInfo.regimeReady && !c.isWeekend)
+              ? `<div class="text-[10px] text-sky-400 mt-0.5 mono">추세A+(${tpInfo.direction}): ${escapeHtml(tpInfo.reason || '눌림 대기')}</div>`
+              : '';
 
             return `<tr class="hover:bg-binanceCard/40 transition">
               <td class="py-2.5 px-3">
@@ -1593,9 +1601,10 @@
                 <div class="text-[10px] text-gray-500">SL $${c.stopPriceUsd ?? '-'}</div>
               </td>
               <td class="py-2.5 px-3">
-                <span class="px-2 py-0.5 rounded text-[10px] font-semibold ${pass ? 'bg-binanceGreen/20 text-binanceGreen' : 'bg-binanceBorder text-gray-400'}">
+                <span class="px-2 py-0.5 rounded text-[10px] font-semibold ${pass ? (isTrendPb ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40' : 'bg-binanceGreen/20 text-binanceGreen') : 'bg-binanceBorder text-gray-400'}">
                   ${escapeHtml(shortReason)}
                 </span>
+                ${tpSubBadge}
               </td>
             </tr>`;
           }).join('')}
@@ -1639,7 +1648,7 @@
               const pnl = (qty * diff) - fee;
               const roe = p.dollars > 0 ? (pnl / p.dollars) * 100 : 0;
               return `<tr>
-                <td class="py-2 px-2.5 mono"><b>$${escapeHtml(p.symbol)}</b> <span class="text-[10px] px-1.5 py-0.5 rounded ${isShort ? 'bg-binanceRed/20 text-binanceRed' : 'bg-binanceGreen/20 text-binanceGreen'}">${isShort ? 'SHORT' : 'LONG'} ${lev}x</span></td>
+                <td class="py-2 px-2.5 mono"><b>$${escapeHtml(p.symbol)}</b> <span class="text-[10px] px-1.5 py-0.5 rounded ${isShort ? 'bg-binanceRed/20 text-binanceRed' : 'bg-binanceGreen/20 text-binanceGreen'}">${isShort ? 'SHORT' : 'LONG'} ${lev}x</span>${p.strategyType === 'TREND_PB' ? ' <span class="text-[9px] px-1 py-0.5 rounded bg-sky-500/20 text-sky-300">추세A+</span>' : ''}</td>
                 <td class="py-2 px-2.5 mono">$${p.entryPriceUsd} ➔ <b>$${p.currentPriceUsd}</b></td>
                 <td class="py-2 px-2.5 mono">$${p.tp1PriceUsd} / <b class="text-binanceGreen">$${p.tp2PriceUsd}</b></td>
                 <td class="py-2 px-2.5 mono text-binanceRed">$${p.stopPriceUsd}</td>
@@ -1938,17 +1947,21 @@
     }
 
     // =========================================================================
-    // 2-1. 상승장·하락장 3중 방어 엔진 컨트롤러
+    // 2-1. 듀얼 Pro-4 레짐·방어 & 정배 추세눌림 A+ 컨트롤러
     // =========================================================================
+    let latestDefenseStatus = null;
+
     function renderDefenseStatus(defSt) {
       if (!defSt) return;
+      latestDefenseStatus = defSt;
       const cfg = defSt.config || {};
-      const activeMode = cfg.mode || 'adaptive';
+      const activeMode = cfg.mode || 'balanced';
+      const trendOn = cfg.trendEngineEnabled !== undefined ? Boolean(cfg.trendEngineEnabled) : true;
       const meta = defSt.modeMeta || {};
 
       const badge = document.getElementById('defenseActiveBadge');
       if (badge) {
-        badge.textContent = meta.label || '변동성적응 (기본)';
+        badge.textContent = meta.label || '듀얼 Pro-4 밸런스 (기본)';
         badge.className = activeMode === 'off'
           ? 'px-2 py-0.5 rounded text-[10px] font-bold mono bg-binanceBorder text-gray-400'
           : 'px-2 py-0.5 rounded text-[10px] font-bold mono bg-binanceYellow/20 text-binanceYellow border border-binanceYellow/40';
@@ -1957,12 +1970,20 @@
       const desc = document.getElementById('defenseDescText');
       if (desc && meta.description) desc.textContent = meta.description;
 
-      for (const m of ['adaptive', 'balanced', 'strict', 'off']) {
+      for (const m of ['balanced', 'adaptive', 'strict', 'off']) {
         const btn = document.getElementById(`defBtn_${m}`);
         if (!btn) continue;
         btn.className = m === activeMode
           ? 'px-2.5 py-1 rounded-lg bg-binanceYellow text-black transition'
           : 'px-2.5 py-1 rounded-lg bg-binanceCard text-gray-400 hover:text-white border border-binanceBorder transition';
+      }
+
+      const trendBtn = document.getElementById('btnTrendEngineToggle');
+      if (trendBtn) {
+        trendBtn.textContent = trendOn ? '추세눌림 A+: ON' : '추세눌림 A+: OFF';
+        trendBtn.className = trendOn
+          ? 'px-2.5 py-1 rounded-lg bg-sky-500/20 text-sky-300 border border-sky-500/40 hover:bg-sky-500/30 transition'
+          : 'px-2.5 py-1 rounded-lg bg-binanceCard text-gray-500 border border-binanceBorder hover:text-white transition';
       }
 
       const cL = defSt.circuit?.LONG || { locked: false, recentSlCount: 0, limit: 2, unlockInMin: 0 };
@@ -2007,6 +2028,28 @@
         }
       } catch (e) {
         showToast('방어 모드 변경 실패: ' + e.message, 'error');
+      }
+    }
+
+    async function toggleTrendEngine() {
+      const curOn = latestDefenseStatus?.config?.trendEngineEnabled !== undefined
+        ? Boolean(latestDefenseStatus.config.trendEngineEnabled)
+        : true;
+      const nextOn = !curOn;
+      try {
+        const res = await fetch('/api/desk/defense-config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ trendEngineEnabled: nextOn })
+        });
+        const out = await res.json();
+        if (out.ok) {
+          if (out.defenseStatus) renderDefenseStatus(out.defenseStatus);
+          await fetchState();
+          showToast(`정배 추세눌림 A+ 엔진이 ${nextOn ? '활성화(ON)' : '비활성화(OFF)'} 되었습니다.`, nextOn ? 'success' : 'info');
+        }
+      } catch (e) {
+        showToast('추세 엔진 토글 실패: ' + e.message, 'error');
       }
     }
 
