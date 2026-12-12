@@ -165,21 +165,20 @@ async function callGeminiAI(promptText, apiKey = DEFAULT_GEMINI_KEY, timeoutMs =
 }
 
 // ============================================================================
-// [데스크 1: Variational DEX 7대 정예 선물 스탑헌팅 역추세 데스크]
-//  - 대상: EWYUSDT > SOXLUSDT > QQQUSDT > ETH > SOL > HYPE > BTC (3분할 우선순위)
+// [데스크 1: Variational DEX 6대 정예 선물 듀얼 Pro-4 데스크]
+//  - 대상: HYPE > SOL > ETH > SOXLUSDT > QQQUSDT > BTC (3분할 우선순위 · EWY 퇴출 완료)
 //  - 시세/호가: Variational Omni DEX 공식 API 실시간 마크가·Bid/Ask 연동
 //  - 주말(토·일) 미국장 휴장 시 자동 작동 중지 (Weekend Guard)
 // ============================================================================
 const STOPHUNT_UNIVERSE = [
-  // 우선순위 1~3: 60일 Zero-Lookahead 백테스트(무조건 R/R > 1.0 보장 · 102전 66승 승률 64.7% · +379.7%) 기반 RWA/ETF 3대장
-  { symbol: 'EWYUSDT', priorityRank: 1, name: 'iShares MSCI South Korea Perp (Variational EWY)', varTicker: 'EWY', hlCoin: null, pair: null, yahoo: 'EWY', tier: '한국증시 듀얼킬존', minHuntPct: 0.35, maxHuntPct: 1.10, asiaMinHuntPct: 1.50, asiaMaxHuntPct: 2.20, dangerTrendPct: 1.40, asiaDangerTrendPct: 2.80, minWickPct: 0.10, stopBufferPct: 0.25, minRetRatio: 0.30, maxRetRatio: 0.80, slCapRatio: 0.90, targetRR: 1.60, reqRevCandle: false, reqPeak90: false, btWinRate: 61.4, bt6mWinRate: 61.4, bt60dWinRate: 61.4, asiaBtWinRate: 61.4, btTrades: 44, btPnl10x: '+103.6%', asiaBtPnl10x: '+24.9%', btRR: 1.60 },
-  { symbol: 'SOXLUSDT', priorityRank: 2, name: 'Direxion Semiconductor Bull 3X Perp (Variational SOXL)', varTicker: 'SOXL', hlCoin: null, pair: null, yahoo: 'SOXL', tier: '반도체 3X 선물', minHuntPct: 2.80, maxHuntPct: 4.20, dangerTrendPct: 4.60, minWickPct: 0.40, stopBufferPct: 0.45, minRetRatio: 0.20, maxRetRatio: 0.55, slCapRatio: 0.85, targetRR: 1.35, reqRevCandle: false, reqPeak90: true, btWinRate: 66.7, bt6mWinRate: 66.7, bt60dWinRate: 66.7, btTrades: 3, btPnl10x: '+27.3%', btRR: 1.35 },
-  { symbol: 'QQQUSDT', priorityRank: 3, name: 'Invesco QQQ Nasdaq 100 Perp (Variational QQQ)', varTicker: 'QQQ', hlCoin: null, pair: null, yahoo: 'QQQ', tier: '나스닥 지수선물', minHuntPct: 0.70, maxHuntPct: 1.35, dangerTrendPct: 1.65, minWickPct: 0.18, stopBufferPct: 0.25, minRetRatio: 0.30, maxRetRatio: 0.80, slCapRatio: 99, targetRR: 1.40, reqRevCandle: false, reqPeak90: false, btWinRate: 62.5, bt6mWinRate: 62.5, bt60dWinRate: 62.5, btTrades: 16, btPnl10x: '+47.3%', btRR: 1.40 },
-  // 우선순위 4~7: 크립토 4대장 (볼밴 %B 연속 3봉 이하 + 현재 %B < 80% 복귀 + 구조적 R/R >= 1.40~1.60)
-  { symbol: 'ETH', priorityRank: 4, name: 'Ethereum Perp (Variational ETH)', varTicker: 'ETH', hlCoin: 'ETH', pair: 'ETHUSDT', yahoo: 'ETH-USD', tier: '크립토 대장', minHuntPct: 1.05, maxHuntPct: 2.20, dangerTrendPct: 2.65, minWickPct: 0.18, stopBufferPct: 0.25, minRetRatio: 0.30, maxRetRatio: 0.80, slCapRatio: 0.65, targetRR: 1.40, reqRevCandle: true, reqPeak90: false, btWinRate: 75.0, bt6mWinRate: 75.0, bt60dWinRate: 75.0, btTrades: 12, btPnl10x: '+67.6%', btRR: 1.40 },
-  { symbol: 'SOL', priorityRank: 5, name: 'Solana Perp (Variational SOL)', varTicker: 'SOL', hlCoin: 'SOL', pair: 'SOLUSDT', yahoo: 'SOL-USD', tier: '크립토 대장', minHuntPct: 1.40, maxHuntPct: 2.65, dangerTrendPct: 3.40, minWickPct: 0.25, stopBufferPct: 0.30, minRetRatio: 0.15, maxRetRatio: 0.70, slCapRatio: 0.65, targetRR: 1.60, reqRevCandle: false, reqPeak90: false, btWinRate: 77.8, bt6mWinRate: 77.8, bt60dWinRate: 77.8, btTrades: 9, btPnl10x: '+76.6%', btRR: 1.60 },
-  { symbol: 'HYPE', priorityRank: 6, name: 'Hyperliquid Perp (Variational HYPE)', varTicker: 'HYPE', hlCoin: 'HYPE', pair: null, yahoo: 'HYPE-USD', tier: '크립토 대장', minHuntPct: 1.00, maxHuntPct: 1.55, dangerTrendPct: 2.00, minWickPct: 0.12, stopBufferPct: 0.35, minRetRatio: 0.15, maxRetRatio: 0.70, slCapRatio: 0.65, targetRR: 1.60, reqRevCandle: true, reqPeak90: false, btWinRate: 57.1, bt6mWinRate: 57.1, bt60dWinRate: 57.1, btTrades: 14, btPnl10x: '+27.1%', btRR: 1.60 },
-  { symbol: 'BTC', priorityRank: 7, name: 'Bitcoin Perp (Variational BTC)', varTicker: 'BTC', hlCoin: 'BTC', pair: 'BTCUSDT', yahoo: 'BTC-USD', tier: '크립토 대장', minHuntPct: 1.05, maxHuntPct: 2.15, dangerTrendPct: 2.80, minWickPct: 0.15, stopBufferPct: 0.25, minRetRatio: 0.30, maxRetRatio: 0.80, slCapRatio: 99, targetRR: 1.60, reqRevCandle: false, reqPeak90: false, btWinRate: 75.0, bt6mWinRate: 75.0, bt60dWinRate: 75.0, btTrades: 4, btPnl10x: '+30.3%', btRR: 1.60 }
+  // 우선순위 1~3: 크립토 핵심 3대장 (실전 승률·손익 최상위: HYPE > SOL > ETH)
+  { symbol: 'HYPE', priorityRank: 1, name: 'Hyperliquid Perp (Variational HYPE)', varTicker: 'HYPE', hlCoin: 'HYPE', pair: null, yahoo: 'HYPE-USD', tier: '크립토 대장', minHuntPct: 1.00, maxHuntPct: 1.55, dangerTrendPct: 2.00, minWickPct: 0.12, stopBufferPct: 0.35, minRetRatio: 0.15, maxRetRatio: 0.70, slCapRatio: 0.65, targetRR: 1.60, reqRevCandle: true, reqPeak90: false, btWinRate: 57.1, bt6mWinRate: 57.1, bt60dWinRate: 57.1, btTrades: 14, btPnl10x: '+27.1%', btRR: 1.60 },
+  { symbol: 'SOL', priorityRank: 2, name: 'Solana Perp (Variational SOL)', varTicker: 'SOL', hlCoin: 'SOL', pair: 'SOLUSDT', yahoo: 'SOL-USD', tier: '크립토 대장', minHuntPct: 1.40, maxHuntPct: 2.65, dangerTrendPct: 3.40, minWickPct: 0.25, stopBufferPct: 0.30, minRetRatio: 0.15, maxRetRatio: 0.70, slCapRatio: 0.65, targetRR: 1.60, reqRevCandle: false, reqPeak90: false, btWinRate: 77.8, bt6mWinRate: 77.8, bt60dWinRate: 77.8, btTrades: 9, btPnl10x: '+76.6%', btRR: 1.60 },
+  { symbol: 'ETH', priorityRank: 3, name: 'Ethereum Perp (Variational ETH)', varTicker: 'ETH', hlCoin: 'ETH', pair: 'ETHUSDT', yahoo: 'ETH-USD', tier: '크립토 대장', minHuntPct: 1.05, maxHuntPct: 2.20, dangerTrendPct: 2.65, minWickPct: 0.18, stopBufferPct: 0.25, minRetRatio: 0.30, maxRetRatio: 0.80, slCapRatio: 0.65, targetRR: 1.40, reqRevCandle: true, reqPeak90: false, btWinRate: 75.0, bt6mWinRate: 75.0, bt60dWinRate: 75.0, btTrades: 12, btPnl10x: '+67.6%', btRR: 1.40 },
+  // 우선순위 4~6: 미국 ETF/지수 선물 + BTC (SOXL > QQQ > BTC)
+  { symbol: 'SOXLUSDT', priorityRank: 4, name: 'Direxion Semiconductor Bull 3X Perp (Variational SOXL)', varTicker: 'SOXL', hlCoin: 'xyz:SOXL', pair: null, yahoo: 'SOXL', tier: '반도체 3X 선물', minHuntPct: 2.80, maxHuntPct: 4.20, dangerTrendPct: 4.60, minWickPct: 0.40, stopBufferPct: 0.45, minRetRatio: 0.20, maxRetRatio: 0.55, slCapRatio: 0.85, targetRR: 1.35, reqRevCandle: false, reqPeak90: true, btWinRate: 66.7, bt6mWinRate: 66.7, bt60dWinRate: 66.7, btTrades: 3, btPnl10x: '+27.3%', btRR: 1.35 },
+  { symbol: 'QQQUSDT', priorityRank: 5, name: 'Invesco QQQ Nasdaq 100 Perp (Variational QQQ)', varTicker: 'QQQ', hlCoin: 'xyz:XYZ100', pair: null, yahoo: 'QQQ', tier: '나스닥 지수선물', minHuntPct: 0.70, maxHuntPct: 1.35, dangerTrendPct: 1.65, minWickPct: 0.18, stopBufferPct: 0.25, minRetRatio: 0.30, maxRetRatio: 0.80, slCapRatio: 99, targetRR: 1.40, reqRevCandle: false, reqPeak90: false, btWinRate: 62.5, bt6mWinRate: 62.5, bt60dWinRate: 62.5, btTrades: 16, btPnl10x: '+47.3%', btRR: 1.40 },
+  { symbol: 'BTC', priorityRank: 6, name: 'Bitcoin Perp (Variational BTC)', varTicker: 'BTC', hlCoin: 'BTC', pair: 'BTCUSDT', yahoo: 'BTC-USD', tier: '크립토 대장', minHuntPct: 1.05, maxHuntPct: 2.15, dangerTrendPct: 2.80, minWickPct: 0.15, stopBufferPct: 0.25, minRetRatio: 0.30, maxRetRatio: 0.80, slCapRatio: 99, targetRR: 1.60, reqRevCandle: false, reqPeak90: false, btWinRate: 75.0, bt6mWinRate: 75.0, bt60dWinRate: 75.0, btTrades: 4, btPnl10x: '+30.3%', btRR: 1.60 }
 ];
 
 const VARIATIONAL_API_BASE = 'https://omni-client-api.prod.ap-northeast-1.variational.io';
@@ -771,11 +770,9 @@ function getStopHuntSessionInfo(refDate = new Date()) {
   const kstMinutesTotal = kstHour * 60 + kstMin;
   const isKoreaOpenKillzone = !isKoreaWeekend && (kstMinutesTotal >= 525 && kstMinutesTotal <= 615);
 
-  let sessionLabel = '평일 미장(21:30~00:30 KST) / 한국장 EWY(08:45~10:15 KST) 킬존 대기 모드';
-  if (isWeekend && isKoreaWeekend) {
+  let sessionLabel = '평일 미장 킬존(21:30~00:30 KST) / 런던·미장 추세눌림 A+ 대기 모드 (6대 정예)';
+  if (isWeekend) {
     sessionLabel = '[주말 휴장 가드 작동 중 (토·일 시장 휴장 — 자동 진입 중지)]';
-  } else if (isKoreaOpenKillzone) {
-    sessionLabel = '[한국장 개장 EWY 킬존 + 추세눌림 A+ 감시 (08:45~10:15 KST)]';
   } else if (isNyPreOpenKillzone) {
     sessionLabel = '[미장 킬존 스탑헌팅 + 추세눌림 A+ 듀얼 가동 (07:30~10:30 ET)]';
   } else if (isActiveHours) {
@@ -1632,6 +1629,7 @@ async function checkContractRiskLive(contractOrSymbol, posObj = null) {
     ? (entryP - riskUnit * 0.25)
     : (entryP + riskUnit * 0.25);
   const trailDistR = Number(posObj.trailingDistR || (posObj.strategyType === 'TREND_PB' ? 0.55 : 0.45));
+  const tpCapR = Number(posObj.tpCapR || (posObj.strategyType === 'TREND_PB' ? 4.5 : 3.5));
   const tpCapP = Number(posObj.tpCapPriceUsd || tp2P || entryP);
   const posAgeMs = posObj?.openedAt ? (Date.now() - new Date(posObj.openedAt).getTime()) : 60000;
   const canLatchTp1 = !Number.isFinite(posAgeMs) || posAgeMs >= 45000;
@@ -1645,13 +1643,13 @@ async function checkContractRiskLive(contractOrSymbol, posObj = null) {
     if (posObj.tp1Reached) posObj.trailingStopPriceUsd = trailStopP;
     if (currentPrice <= tpCapP) {
       action = 'CLOSE';
-      reason = `[SHORT ${lev}x 3.5R 상한 완승] 최대 목표가(TP2 $${tpCapP}) 도달 전량 익절 (${lev}x ROE +${pnlPct}%)`;
+      reason = `[SHORT ${lev}x ${tpCapR}R 상한 완승] 최대 목표가(TP2 $${tpCapP}) 도달 전량 익절 (${lev}x ROE +${pnlPct}%)`;
     } else if (currentPrice >= stopP) {
       action = 'CLOSE';
-      reason = `[SHORT ${lev}x 칼손절] 스탑헌팅 고점 방어선(SL $${stopP}) 재돌파 즉시 손절 (${lev}x ROE ${pnlPct}%)`;
+      reason = `[SHORT ${lev}x 칼손절] 방어선(SL $${stopP}) 재돌파 즉시 손절 (${lev}x ROE ${pnlPct}%)`;
     } else if (posObj.tp1Reached && currentPrice >= trailStopP && currentPrice <= minProfitPrice) {
       action = 'CLOSE';
-      reason = `[SHORT ${lev}x 0.45R 트레일링 익절] 최저점 $${posObj.bestPriceUsd} ➔ 트레일링선 $${trailStopP} 반등 수익 확정 (${lev}x ROE ${pnlPct >= 0 ? '+' : ''}${pnlPct}%)`;
+      reason = `[SHORT ${lev}x ${trailDistR}R 트레일링 익절] 최저점 $${posObj.bestPriceUsd} ➔ 트레일링선 $${trailStopP} 반등 수익 확정 (${lev}x ROE ${pnlPct >= 0 ? '+' : ''}${pnlPct}%)`;
     } else if (canLatchTp1 && currentPrice <= tp1P) {
       posObj.tp1Reached = true;
       posObj.trailingStopPriceUsd = trailStopP;
@@ -1661,13 +1659,13 @@ async function checkContractRiskLive(contractOrSymbol, posObj = null) {
     if (posObj.tp1Reached) posObj.trailingStopPriceUsd = trailStopP;
     if (currentPrice >= tpCapP) {
       action = 'CLOSE';
-      reason = `[LONG ${lev}x 3.5R 상한 완승] 최대 목표가(TP2 $${tpCapP}) 도달 전량 익절 (${lev}x ROE +${pnlPct}%)`;
+      reason = `[LONG ${lev}x ${tpCapR}R 상한 완승] 최대 목표가(TP2 $${tpCapP}) 도달 전량 익절 (${lev}x ROE +${pnlPct}%)`;
     } else if (currentPrice <= stopP) {
       action = 'CLOSE';
-      reason = `[LONG ${lev}x 칼손절] 스탑헌팅 저점 방어선(SL $${stopP}) 재이탈 즉시 손절 (${lev}x ROE ${pnlPct}%)`;
+      reason = `[LONG ${lev}x 칼손절] 방어선(SL $${stopP}) 재이탈 즉시 손절 (${lev}x ROE ${pnlPct}%)`;
     } else if (posObj.tp1Reached && currentPrice <= trailStopP && currentPrice >= minProfitPrice) {
       action = 'CLOSE';
-      reason = `[LONG ${lev}x 0.45R 트레일링 익절] 최고점 $${posObj.bestPriceUsd} ➔ 트레일링선 $${trailStopP} 눌림 수익 확정 (${lev}x ROE ${pnlPct >= 0 ? '+' : ''}${pnlPct}%)`;
+      reason = `[LONG ${lev}x ${trailDistR}R 트레일링 익절] 최고점 $${posObj.bestPriceUsd} ➔ 트레일링선 $${trailStopP} 눌림 수익 확정 (${lev}x ROE ${pnlPct >= 0 ? '+' : ''}${pnlPct}%)`;
     } else if (canLatchTp1 && currentPrice >= tp1P) {
       posObj.tp1Reached = true;
       posObj.trailingStopPriceUsd = trailStopP;

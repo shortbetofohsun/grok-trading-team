@@ -367,9 +367,24 @@ function addLog(type, text) {
     text
   };
   state.logs.unshift(item);
-  if (state.logs.length > 80) {
-    state.logs = state.logs.slice(0, 80);
+  // 중요 거래/시스템 로그(ENTRY/EXIT/INFO 등 최대 180건)와 스캔 로그(SCAN 최대 60건) 분리 보관
+  const kept = [];
+  let scanCount = 0;
+  let coreCount = 0;
+  for (const entry of state.logs) {
+    if (entry?.type === 'SCAN') {
+      if (scanCount < 60) {
+        kept.push(entry);
+        scanCount += 1;
+      }
+    } else {
+      if (coreCount < 180) {
+        kept.push(entry);
+        coreCount += 1;
+      }
+    }
   }
+  state.logs = kept;
   saveState();
   return item;
 }
@@ -748,17 +763,18 @@ async function settleAndNotifyStopHuntPosition(pos, exitPriceUsd, closeReason, t
 // 1. 좌측 엔진: Variational DEX 10x 스탑헌팅 역추세 스캔 & 모의체결
 // ============================================================================
 const STOPHUNT_PRIORITY = {
-  EWYUSDT: 1,
-  SOXLUSDT: 2,
-  QQQUSDT: 3,
-  ETH: 4,
-  SOL: 5,
-  HYPE: 6,
-  BTC: 7
+  HYPE: 1,
+  SOL: 2,
+  ETH: 3,
+  SOXLUSDT: 4,
+  QQQUSDT: 5,
+  BTC: 6
 };
 const MAX_STOPHUNT_SLOTS = 3;
 const CRYPTO_STOPHUNT_SET = new Set(['BTC', 'ETH', 'SOL', 'HYPE']);
 const enteringSymbols = new Set();
+let lastBridgeOfflineWarnAt = 0;
+const BRIDGE_OFFLINE_WARN_COOLDOWN_MS = 60 * 60 * 1000;
 
 function normalizeStopHuntTicker(sym) {
   return String(sym || '').toUpperCase().replace(/USDT$/, '').trim();
@@ -890,7 +906,7 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
       : `${scanOut.sessionInfo?.sessionLabel || '평일 감시'} (${scanOut.sessionInfo?.nyTimeStr || ''})`;
 
     const modeMeta = DEFENSE_MODES[defenseCfg.mode] || DEFENSE_MODES.balanced;
-    addLog('SCAN', `[${triggerSource}] 7대 선물 스캔 완료 — 타점 통과 ${vetOut.passedCount}건 / 대기 ${vetOut.rejectedCount}건 | 방어:${modeMeta.shortLabel}${defenseCfg.trendEngineEnabled ? '+추세A+' : ''} | ${sessionStr}`);
+    addLog('SCAN', `[${triggerSource}] ${STOPHUNT_UNIVERSE.length}대 선물 스캔 완료 — 타점 통과 ${vetOut.passedCount}건 / 대기 ${vetOut.rejectedCount}건 | 방어:${modeMeta.shortLabel}${defenseCfg.trendEngineEnabled ? '+추세A+' : ''} | ${sessionStr}`);
 
     const maxSlots = Math.max(1, Number(state.liveBridge?.maxSlots || MAX_STOPHUNT_SLOTS));
     const prioritizedPassed = [...vetOut.passed].sort((a, b) => {
@@ -963,6 +979,20 @@ async function executeStopHuntScan(triggerSource = '수동 스캔') {
           if (isAnyLiveTradingActive()) {
             try {
               if (state.liveBridge?.enabled) {
+                if (!isEdgeBridgeConnected()) {
+                  const nowTs = Date.now();
+                  addLog('ENTRY', `[브리지 오프라인 스킵] $${c.symbol} ${c.direction} — Edge 탭 미연결(PC 꺼짐 등)로 25초 대기 없이 즉시 보류`);
+                  if (nowTs - lastBridgeOfflineWarnAt >= BRIDGE_OFFLINE_WARN_COOLDOWN_MS) {
+                    lastBridgeOfflineWarnAt = nowTs;
+                    await sendTelegramNotification(
+                      `<b>[Edge 브리지 오프라인 알림 — 1시간 1회]</b>\n\n` +
+                      `타점 포착(<b>$${c.symbol} ${c.direction}</b>)되었으나 Edge <code>omni.variational.io</code> 탭 연결이 오프라인 상태라 진입을 보류했습니다.\n` +
+                      `(동일 알림은 1시간 동안 추가 발송되지 않습니다.)`,
+                      true
+                    );
+                  }
+                  continue;
+                }
                 const cfg = state.liveBridge || {};
                 const allowed = String(cfg.allowedAddress || '').trim().toLowerCase();
                 const actual = String(edgeBridgeRuntime.connectedAddress || '').trim().toLowerCase();
@@ -1683,6 +1713,7 @@ async function pollVariationalPriceAlerts() {
         }
 
         const prec = entryP >= 1000 ? 2 : entryP >= 10 ? 3 : entryP >= 1 ? 4 : 5;
+        const tpCapR = Number(pos.tpCapR || (pos.strategyType === 'TREND_PB' ? 4.5 : 3.5));
         let shouldClose = false;
         let closeReason = '';
 
@@ -1694,13 +1725,13 @@ async function pollVariationalPriceAlerts() {
           }
           if (curP <= tpCapP) {
             shouldClose = true;
-            closeReason = `3.5R 최대 목표가(TP2 $${tpCapP}) 도달 전량 익절`;
+            closeReason = `${tpCapR}R 최대 목표가(TP2 $${tpCapP}) 도달 전량 익절`;
           } else if (curP >= stopP) {
             shouldClose = true;
-            closeReason = `스탑헌팅 고점 방어선(SL $${stopP}) 돌파 칼손절`;
+            closeReason = `방어선(SL $${stopP}) 돌파 칼손절`;
           } else if (pos.tp1Reached && curP >= trailStopP && curP <= minProfitPrice) {
             shouldClose = true;
-            closeReason = `TP1 돌파 후 0.45R 트레일링 익절 (최저점 $${pos.bestPriceUsd} ➔ 트레일링선 $${trailStopP})`;
+            closeReason = `TP1 돌파 후 ${trailDistR}R 트레일링 익절 (최저점 $${pos.bestPriceUsd} ➔ 트레일링선 $${trailStopP})`;
           } else if (canLatchTp1 && curP <= tp1P) {
             pos.tp1Reached = true;
             pos.trailingStopPriceUsd = trailStopP;
@@ -1714,13 +1745,13 @@ async function pollVariationalPriceAlerts() {
           }
           if (curP >= tpCapP) {
             shouldClose = true;
-            closeReason = `3.5R 최대 목표가(TP2 $${tpCapP}) 도달 전량 익절`;
+            closeReason = `${tpCapR}R 최대 목표가(TP2 $${tpCapP}) 도달 전량 익절`;
           } else if (curP <= stopP) {
             shouldClose = true;
-            closeReason = `스탑헌팅 저점 방어선(SL $${stopP}) 이탈 칼손절`;
+            closeReason = `방어선(SL $${stopP}) 이탈 칼손절`;
           } else if (pos.tp1Reached && curP <= trailStopP && curP >= minProfitPrice) {
             shouldClose = true;
-            closeReason = `TP1 돌파 후 0.45R 트레일링 익절 (최고점 $${pos.bestPriceUsd} ➔ 트레일링선 $${trailStopP})`;
+            closeReason = `TP1 돌파 후 ${trailDistR}R 트레일링 익절 (최고점 $${pos.bestPriceUsd} ➔ 트레일링선 $${trailStopP})`;
           } else if (canLatchTp1 && curP >= tp1P) {
             pos.tp1Reached = true;
             pos.trailingStopPriceUsd = trailStopP;
@@ -1910,10 +1941,9 @@ setInterval(async () => {
     activeScanTick += 1;
     const sInfo = getStopHuntSessionInfo();
     const defCfg = getDefenseConfig();
-    const isKillzone = sInfo.isNyPreOpenKillzone || sInfo.isKoreaOpenKillzone;
+    const isKillzone = sInfo.isNyPreOpenKillzone;
     if (isKillzone && state.routines.scan15mEnabled) {
-      const scanLabel = sInfo.isKoreaOpenKillzone ? '한국장 EWY 킬존 1분 자동스캔' : '미장 킬존 1분 자동스캔';
-      await executeStopHuntScan(scanLabel);
+      await executeStopHuntScan('미장 킬존 1분 자동스캔');
     } else if (!sInfo.isWeekend && sInfo.isActiveHours && defCfg.trendEngineEnabled && state.routines.scan15mEnabled && (activeScanTick % 3 === 0)) {
       await executeStopHuntScan('런던/미장 추세눌림 A+ 3분 자동스캔');
     }
@@ -2078,7 +2108,7 @@ const server = http.createServer(async (req, res) => {
     const msg = [
       `<b>[Variational 10x 스탑헌팅 봇 — 텔레그램 알림 테스트]</b>`,
       ``,
-      `• <b>감시 대상 (7종목):</b> BTC, ETH, SOL, HYPE, QQQ, SOXL, EWY`,
+      `• <b>감시 대상 (6대 정예):</b> HYPE, SOL, ETH, SOXL, QQQ, BTC`,
       `• <b>금고 평가액:</b> $${p.totalEquityUsd.toFixed(2)} (가용 현금 $${p.cashUsd.toFixed(2)})`,
       `• <b>열린 10x 포지션:</b> ${state.desks.memecoin.openPositions.length}개`,
       `• <b>자동 발송:</b> 킬존(07:30~10:30 ET) 확정 구간 진입 시 모의 매수/매도 및 실시간 익절(TP)/손절(SL) 알림이 즉시 전송됩니다.`,
