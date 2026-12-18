@@ -33,7 +33,7 @@ const HL_UNIVERSE = [
 
 function getDefaultHlRuntime() {
   return {
-    autoTradeEnabled: false, // 최초 전환 시 안전을 위해 OFF 기본 -> 잔고/$12 테스트 확인 후 ON!
+    autoTradeEnabled: String(process.env.HL_AUTO_TRADE || 'false').toLowerCase() === 'true', // HL_AUTO_TRADE=true 시 Render 재부팅 후에도 자동매매 ON 영구 유지!
     defenseMode: 'balanced',
     trendEngineEnabled: true,
     maxSlots: Number(process.env.HL_MAX_SLOTS || 4),

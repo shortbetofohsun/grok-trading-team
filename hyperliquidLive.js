@@ -44,7 +44,7 @@ const HL_TESTNET_API = 'https://api.hyperliquid-testnet.xyz';
 const HL_SH_MAX_LEVERAGE = 18; // 스탑헌팅 안전 레버리지 상한 (60일 백테스트 최적값)
 const HL_MIN_NOTIONAL_USD = 10.5; // Hyperliquid perp 최소 주문 금액($10) 안전 여유
 const HL_DEFAULT_SLIPPAGE_BPS = 55; // IOC 시장가 슬리피지 허용치 (0.55%)
-const META_CACHE_TTL_MS = 5 * 60 * 1000;
+const META_CACHE_TTL_MS = 60 * 60 * 1000; // 60분 캐시 (perpDexs/meta 429 방지)
 
 const HL_OPTION_B_MAP = {
   HYPE: {
@@ -438,11 +438,9 @@ async function refreshHlMetaCache(force = false) {
     return metaCache;
   }
 
-  const [perpDexs, mainMeta, xyzMeta] = await Promise.all([
-    hlInfoPost({ type: 'perpDexs' }),
-    hlInfoPost({ type: 'meta' }),
-    hlInfoPost({ type: 'meta', dex: 'xyz' }).catch(() => ({ universe: [] }))
-  ]);
+  const perpDexs = await hlInfoPost({ type: 'perpDexs' });
+  const mainMeta = await hlInfoPost({ type: 'meta' });
+  const xyzMeta = await hlInfoPost({ type: 'meta', dex: 'xyz' }).catch(() => ({ universe: [] }));
 
   const dexList = Array.isArray(perpDexs) ? perpDexs : [];
   const xyzIdx = dexList.findIndex(d => d && d.name === 'xyz');
