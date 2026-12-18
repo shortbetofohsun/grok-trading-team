@@ -1,0 +1,24 @@
+name: Render Golden-Hours Keepalive
+
+on:
+  schedule:
+    # Hyperliquid 24/7 정예 황금 시간표에 맞춰 10분마다 Render /healthz 호출 (월 ~500h/750h 안전 유지)
+    # 1) 평일 아시아 오전 PB (09:00~14:00 KST = 00:00~05:00 UTC) + 10분 전 기상 & 20분 버퍼
+    - cron: '*/10 0-5 * * 1-5'
+    # 2) 평일 미장 킬존 듀얼 (21:30~00:30 KST = 12:30~15:30 UTC) + 10분 전 기상 & 30분 버퍼
+    - cron: '*/10 12-16 * * 1-5'
+    # 3) 평일 심야 미장마감 SH (06:00~09:00 KST = 21:00~23:59 UTC) + 10분 전 기상
+    - cron: '*/10 20-23 * * 1-5'
+    # 4) 주말 크립토 전용 PB (토 09:00 KST ~ 월 09:00 KST = 토 00:00 UTC ~ 일 23:59 UTC)
+    - cron: '*/10 * * * 0,6'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wake & Keep Render Alive (/healthz)
+        run: |
+          echo "Pinging Render /healthz at $(date -u)"
+          curl -fsS --max-time 60 --retry 2 "https://grok-trading-team.onrender.com/healthz" || true
+          echo ""

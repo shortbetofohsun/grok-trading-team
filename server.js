@@ -2759,12 +2759,20 @@ function startServer(port = 3000) {
       }, 1000);
     }
 
-    // Render 무료 서버 슬립(15분 절전) 방지용 자체 헬스체크 핑 (중복 스캔/점검은 상단 5분/15분 루프 전담)
+    // Render 무료 750시간 절약형 스마트 자체 핑:
+    //  - 매매 시간대(황금 스케줄) 또는 열린 포지션이 있을 때만 10분마다 /healthz 핑(트레일링 무중단 보장)
+    //  - 휴식 시간 + 포지션 0건일 때는 자체 핑 중단 -> 15분 후 자동 절전(월 ~500h / 750h 안전 유지!)
     setInterval(() => {
       try {
-        if (process.env.RENDER_EXTERNAL_URL) {
-          fetchJson(`${process.env.RENDER_EXTERNAL_URL.replace(/\/$/, '')}/healthz`, {}, 5000).catch(() => {});
+        if (!process.env.RENDER_EXTERNAL_URL) return;
+        if (IS_HL_VENUE) {
+          const s = hlLive.getHlGoldenSessionInfo();
+          const hasOpen = Object.keys(hlEngine.getHlRuntimeState()?.trackedPositions || {}).length > 0;
+          if (!s.allowStopHunt && !s.allowTrendPbAny && !hasOpen) {
+            return; // 휴식 시간 + 무포지션 -> 절전 허용하여 무료 750시간 절약
+          }
         }
+        fetchJson(`${process.env.RENDER_EXTERNAL_URL.replace(/\/$/, '')}/healthz`, {}, 5000).catch(() => {});
       } catch {}
     }, 10 * 60 * 1000);
   });
