@@ -341,10 +341,16 @@ async function scanHyperliquidUniverse(opts = {}) {
           cand.trendPullback.eligibleSession = false;
           cand.trendPullback.reason = pbCheck.reason;
         }
-        // Hyperliquid 레버리지 규칙 적용 (maxLev<=10 -> 10x 풀배율, SH 18x 캡, PB 5~20x)
-        cand.leverage = hl.clampEffectiveLeverage(cand.leverage || 18, { maxLeverage: item.maxLev }, 'STOPHUNT');
+        // Hyperliquid 레버리지 규칙 적용 (SH: 종목별 거래소 최대레버 + 청산방지 가드 65/손절폭%, PB: 리스크고정 5~20x / 저배율 10x 풀)
+        const shStopDistPct = (cand.priceUsd > 0 && cand.stopPriceUsd > 0)
+          ? (Math.abs(cand.priceUsd - cand.stopPriceUsd) / cand.priceUsd) * 100
+          : 0;
+        cand.leverage = hl.clampEffectiveLeverage(item.maxLev, { maxLeverage: item.maxLev }, 'STOPHUNT', shStopDistPct);
         if (cand.trendPullback) {
-          cand.trendPullback.leverage = hl.clampEffectiveLeverage(cand.trendPullback.leverage || 15, { maxLeverage: item.maxLev }, 'TREND_PB');
+          const pbStopDistPct = (cand.trendPullback.entryPriceUsd > 0 && cand.trendPullback.stopPriceUsd > 0)
+            ? (Math.abs(cand.trendPullback.entryPriceUsd - cand.trendPullback.stopPriceUsd) / cand.trendPullback.entryPriceUsd) * 100
+            : 0;
+          cand.trendPullback.leverage = hl.clampEffectiveLeverage(cand.trendPullback.leverage || 15, { maxLeverage: item.maxLev }, 'TREND_PB', pbStopDistPct);
         }
 
         return {
@@ -409,7 +415,10 @@ async function scanHyperliquidUniverse(opts = {}) {
     const allowedCheck = hl.isHlSymbolAllowedNow(c.symbol, strat, refDate);
     if (!allowedCheck.allowed) continue; // 최종 시간표/전략 안전 잠금!
     c.strategyType = strat;
-    c.leverage = hl.clampEffectiveLeverage(c.leverage, { maxLeverage: c.maxLev || 10 }, strat);
+    const stopDistPct = (c.priceUsd > 0 && c.stopPriceUsd > 0)
+      ? (Math.abs(c.priceUsd - c.stopPriceUsd) / c.priceUsd) * 100
+      : 0;
+    c.leverage = hl.clampEffectiveLeverage(strat === 'STOPHUNT' ? (c.maxLev || 10) : c.leverage, { maxLeverage: c.maxLev || 10 }, strat, stopDistPct);
     passed.push({ ...vr, candidate: c });
   }
   passed.sort((a, b) => (a.candidate.priorityRank || 99) - (b.candidate.priorityRank || 99));

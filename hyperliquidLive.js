@@ -41,7 +41,8 @@ const { encode: msgpackEncode } = require('@msgpack/msgpack');
 const HL_MAINNET_API = 'https://api.hyperliquid.xyz';
 const HL_TESTNET_API = 'https://api.hyperliquid-testnet.xyz';
 
-const HL_SH_MAX_LEVERAGE = 18; // 스탑헌팅 안전 레버리지 상한 (60일 백테스트 최적값)
+const HL_SH_MAX_LEVERAGE = 40; // 스탑헌팅 종목별 거래소 최대레버리지 허용 (청산방지 가드 65/stopDistPct 동시 적용)
+const HL_LIQ_GUARD_RISK_PCT = 65; // 격리마진 강제청산 원천 차단: 1R 손절 시 슬롯 증거금 최대 65% 이내 제한
 const HL_MIN_NOTIONAL_USD = 10.5; // Hyperliquid perp 최소 주문 금액($10) 안전 여유
 const HL_DEFAULT_SLIPPAGE_BPS = 55; // IOC 시장가 슬리피지 허용치 (0.55%)
 const META_CACHE_TTL_MS = 60 * 60 * 1000; // 60분 캐시 (perpDexs/meta 429 방지)
@@ -1029,22 +1030,33 @@ async function fetchHlUserFills(overrideAddress = null, limit = 120, opts = {}) 
 // ============================================================================
 // 6. 레버리지 설정 · IOC 진입(+네이티브 TP/SL 트리거) · 청산 · 마이크로 왕복 테스트
 // ============================================================================
-function clampEffectiveLeverage(requestedLev, assetMeta, strategyType = 'STOPHUNT') {
+function clampEffectiveLeverage(requestedLev, assetMeta, strategyType = 'STOPHUNT', stopDistPct = 0) {
   const strat = String(strategyType || 'STOPHUNT').toUpperCase();
-  const stratCap = strat === 'STOPHUNT' ? HL_SH_MAX_LEVERAGE : 20;
-  const venueCap = Number(assetMeta?.maxLeverage || 10);
-  // 최대 레버리지가 낮은 종목(<=10x: HYPE, xyz:SOXL)은 눌림매매(TREND_PB)도 거래소 최대 배율(10x) 그대로 사용
+  const venueCap = Math.max(1, Number(assetMeta?.maxLeverage || 10));
+  const stopPct = Number(stopDistPct || 0);
+  const liqGuardCap = stopPct > 0
+    ? Math.max(5, Math.floor(HL_LIQ_GUARD_RISK_PCT / stopPct))
+    : venueCap;
+
+  // 최대 레버리지가 낮은 종목(<=10x: HYPE, xyz:NVDA, xyz:SOXL, ZEC)은 SH/PB 모두 거래소 최대 배율(10x) 그대로 사용
   if (venueCap <= 10) {
-    return Math.max(1, venueCap);
+    return venueCap;
   }
-  const req = Math.round(Number(requestedLev || stratCap));
-  return Math.max(1, Math.min(req, stratCap, venueCap));
+
+  // 스탑헌팅(STOPHUNT): 종목별 거래소 최대 레버리지 풀가동 + 청산방지 가드(65 ÷ 손절폭%) 적용!
+  if (strat === 'STOPHUNT') {
+    return Math.max(5, Math.min(venueCap, liqGuardCap));
+  }
+
+  // 정배 추세눌림 A+(TREND_PB): 리스크고정 자동 레버리지(5~20x) + 청산방지 가드 유지
+  const req = Math.round(Number(requestedLev || 15));
+  return Math.max(5, Math.min(req, 20, venueCap, liqGuardCap));
 }
 
 async function setHlLeverage(symbolOrCoin, targetLeverage, opts = {}) {
   const meta = await resolveHlAssetMeta(symbolOrCoin);
-  const effLev = clampEffectiveLeverage(targetLeverage, meta, opts.strategyType);
-  // 3분할 안전 운용 + xyz:SOXL(onlyIsolated) 호환성을 위해 기본 Isolated(isCross: false) 권장
+  const effLev = clampEffectiveLeverage(targetLeverage, meta, opts.strategyType, opts.stopDistPct);
+  // 4분할 안전 운용 + xyz:SOXL/EWY(onlyIsolated) 호환성을 위해 기본 Isolated(isCross: false) 권장
   const isCross = meta.onlyIsolated ? false : Boolean(opts.isCross === true);
 
   const action = {
@@ -1081,20 +1093,24 @@ async function executeHlEntry(cand, marginUsd, opts = {}) {
   const isBuy = dir === 'LONG';
   const strat = String(cand.strategyType || 'STOPHUNT').toUpperCase();
 
-  // 1) 레버리지 동기화
-  const levRes = await setHlLeverage(meta.hlCoin, cand.leverage || (strat === 'STOPHUNT' ? HL_SH_MAX_LEVERAGE : 15), {
-    ...opts,
-    strategyType: strat,
-    isCross: false
-  });
-  const effLev = levRes.leverage;
-
-  // 2) 실시간 마크/미드가 기준 주문 수량·슬리피지 가격 산출
+  // 1) 실시간 마크가 조회 후 손절폭 기반 청산방지 가드 적용하여 레버리지 동기화
   const mids = await fetchHlMids();
   const midPrice = Number(mids.get(meta.hlCoin) || cand.priceUsd || 0);
   if (!Number.isFinite(midPrice) || midPrice <= 0) {
     throw new Error(`Hyperliquid 실시간 시세 조회 실패 (${meta.hlCoin})`);
   }
+  const slRef = Number(cand.stopPriceUsd || 0);
+  const liveStopDistPct = (slRef > 0 && midPrice > 0) ? (Math.abs(midPrice - slRef) / midPrice) * 100 : 0;
+
+  const levRes = await setHlLeverage(meta.hlCoin, cand.leverage || (strat === 'STOPHUNT' ? meta.maxLeverage : 15), {
+    ...opts,
+    strategyType: strat,
+    stopDistPct: liveStopDistPct,
+    isCross: false
+  });
+  const effLev = levRes.leverage;
+
+  // 2) 주문 수량·슬리피지 가격 산출
 
   const notionalUsd = Number(marginUsd) * effLev;
   if (notionalUsd < HL_MIN_NOTIONAL_USD) {

@@ -108,7 +108,7 @@
           <button data-mode="strict" onclick="setDefenseMode('strict')" class="def-btn px-2.5 py-1 rounded-lg font-semibold transition">엄격</button>
           <button data-mode="off" onclick="setDefenseMode('off')" class="def-btn px-2.5 py-1 rounded-lg font-semibold transition">OFF</button>
         </div>
-        <span id="slotRuleBadge" class="px-2.5 py-1 rounded-lg bg-hlPanel border border-hlBorder text-slate-300 mono text-[11px]">4분할 · 동방향2 · 크립토1 · SH≤18x</span>
+        <span id="slotRuleBadge" class="px-2.5 py-1 rounded-lg bg-hlPanel border border-hlBorder text-slate-300 mono text-[11px]">4분할 · 동방향2 · 크립토1 · SH 종목최대레버(청산가드)</span>
       </div>
     </section>
 
@@ -275,7 +275,7 @@
             <div class="font-bold text-amber-300 mb-1">리스크 · 레버리지 안전 규칙</div>
             <div>• <b>4분할 슬롯</b> · 동방향 최대 2슬롯 · <b>크립토 동방향 최대 1슬롯 고정</b></div>
             <div>• <b>저배율 종목(≤10x)</b> (`HYPE · xyz:NVDA · xyz:SOXL · ZEC`): 스탑헌팅·눌림 모두 <b>10x 풀배율</b></div>
-            <div>• <b>고배율 종목</b>: 스탑헌팅 <b>최대 18x 캡</b> · 추세눌림 리스크고정 자동 <b>5~20x</b></div>
+            <div>• <b>고배율 종목</b>: 스탑헌팅 <b>종목별 거래소 최대레버</b>(BTC 40x · XYZ100 30x · ETH/GOLD 25x · SOL/CL 20x · 청산방지 가드 65÷손절폭% 적용) · 추세눌림 자동 <b>5~20x</b></div>
             <div>• <b>트레일링 익절</b>: SH `TP1 +1.15R / 0.45R 트레일 / 3.5R 상한` · 눌림 `TP1 +1.35R / 0.55R 트레일 / 4.5R 상한`</div>
             <div>• <b>이중 방어</b>: 진입 즉시 거래소 네이티브 SL·TP 트리거 자동 등록 + 4시간 2연패 서킷브레이커</div>
           </div>
@@ -403,7 +403,7 @@
           ? 'def-btn px-2.5 py-1 rounded-lg font-bold bg-hlMint text-slate-950 transition'
           : 'def-btn px-2.5 py-1 rounded-lg font-medium text-slate-400 hover:text-white transition';
       });
-      document.getElementById('slotRuleBadge').textContent = `${cfg.maxSlots || 4}분할 · 동방향${cfg.maxSameDirSlots || 2} · 크립토${cfg.maxCryptoSameDirSlots || 1} · SH≤${cfg.shMaxLeverage || 18}x`;
+      document.getElementById('slotRuleBadge').textContent = `${cfg.maxSlots || 4}분할 · 동방향${cfg.maxSameDirSlots || 2} · 크립토${cfg.maxCryptoSameDirSlots || 1} · SH 종목최대레버(청산가드)`;
 
       // KPI Cards
       const maxSlots = cfg.maxSlots || 4;
