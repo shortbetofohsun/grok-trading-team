@@ -309,10 +309,10 @@ function getHlGoldenSessionInfo(refDate = new Date()) {
     sessionLabel = '[주말 크립토 전용] 정배 추세눌림 A+ 가동 (HYPE·SOL·ETH·BTC · SH/주식 차단)';
   } else if (isUsKillzone) {
     sessionTag = 'US_KILLZONE_DUAL';
-    sessionLabel = '[미장 킬존 듀얼] 스탑헌팅(≤18x) + 정배 추세눌림 A+ 동시 가동 (21:30~00:30 KST)';
+    sessionLabel = '[미장 킬존 듀얼] 스탑헌팅(최대배율·청산가드) + 정배 추세눌림 A+ 동시 가동 (21:30~00:30 KST)';
   } else if (isLateNightUsClose) {
     sessionTag = 'LATE_NIGHT_SH';
-    sessionLabel = '[심야 미장마감 SH] 스탑헌팅(≤18x) 단독 가동 · 추세눌림 차단 (06:00~09:00 KST)';
+    sessionLabel = '[심야 미장마감 SH] 스탑헌팅(최대배율·청산가드) 단독 가동 · 추세눌림 차단 (06:00~09:00 KST)';
   } else if (isAsiaMorning) {
     sessionTag = 'ASIA_MORNING_PB';
     sessionLabel = '[아시아 오전 PB] 정배 추세눌림 A+ 단독 가동 · 스탑헌팅 차단 (09:00~14:00 KST)';
@@ -380,43 +380,80 @@ function isHlSymbolAllowedNow(symbolOrCoin, strategyType = 'STOPHUNT', refDate =
 }
 
 // ============================================================================
-// 2. Hyperliquid Info API & 동적 메타/HIP-3 Asset ID 조회
+// 2. Hyperliquid Info API (글로벌 직렬 페이서 + 429 쿨다운) & 동적 메타/HIP-3 Asset ID 조회
 // ============================================================================
+let hlInfoQueue = Promise.resolve();
+let lastHlInfoFinishAt = 0;
+let globalHlRateLimitUntil = 0;
+
+function runInHlInfoQueue(minGapMs, fn) {
+  const task = hlInfoQueue.then(async () => {
+    const now = Date.now();
+    const waitRate = Math.max(0, globalHlRateLimitUntil - now);
+    const waitGap = Math.max(0, (lastHlInfoFinishAt + minGapMs) - (now + waitRate));
+    const totalWait = waitRate + waitGap;
+    if (totalWait > 0) {
+      await new Promise(r => setTimeout(r, totalWait));
+    }
+    try {
+      return await fn();
+    } finally {
+      lastHlInfoFinishAt = Date.now();
+    }
+  });
+  hlInfoQueue = task.catch(() => {});
+  return task;
+}
+
 async function hlInfoPost(payload, opts = {}) {
   const cfg = getHlEnvConfig();
   const base = opts.apiBase || cfg.apiBase;
-  const maxRetries = opts.retries !== undefined ? Number(opts.retries) : 3;
+  const maxRetries = opts.retries !== undefined ? Number(opts.retries) : 4;
+  const isHeavy = payload?.type === 'candleSnapshot';
+  const minGapMs = opts.minGapMs !== undefined ? Number(opts.minGapMs) : (isHeavy ? 420 : 160);
   let lastErr = null;
+
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      const res = await fetch(`${base}/info`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(opts.timeoutMs || 12000)
+      const outcome = await runInHlInfoQueue(minGapMs, async () => {
+        const res = await fetch(`${base}/info`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(opts.timeoutMs || 12000)
+        });
+        const text = await res.text();
+        return { status: res.status, ok: res.ok, text };
       });
-      const text = await res.text();
-      if (res.status === 429 || res.status >= 500) {
-        lastErr = new Error(`Hyperliquid /info ${payload?.type} HTTP ${res.status}: ${text.slice(0, 180)}`);
+
+      if (outcome.status === 429 || outcome.status >= 500) {
+        lastErr = new Error(`Hyperliquid /info ${payload?.type} HTTP ${outcome.status}: ${outcome.text.slice(0, 180)}`);
+        if (outcome.status === 429) {
+          const coolMs = Math.min(9000, 1600 * (2 ** attempt) + Math.floor(Math.random() * 400));
+          globalHlRateLimitUntil = Math.max(globalHlRateLimitUntil, Date.now() + coolMs);
+        }
         if (attempt < maxRetries) {
-          const waitMs = 500 * (2 ** attempt) + Math.floor(Math.random() * 250);
+          const waitMs = Math.min(9000, 1400 * (2 ** attempt) + Math.floor(Math.random() * 350));
           await new Promise(r => setTimeout(r, waitMs));
           continue;
         }
         throw lastErr;
       }
-      if (!res.ok) {
-        throw new Error(`Hyperliquid /info ${payload?.type} HTTP ${res.status}: ${text.slice(0, 240)}`);
+      if (!outcome.ok) {
+        throw new Error(`Hyperliquid /info ${payload?.type} HTTP ${outcome.status}: ${outcome.text.slice(0, 240)}`);
       }
       try {
-        return JSON.parse(text);
+        return JSON.parse(outcome.text);
       } catch {
-        throw new Error(`Hyperliquid /info invalid JSON: ${text.slice(0, 200)}`);
+        throw new Error(`Hyperliquid /info invalid JSON: ${outcome.text.slice(0, 200)}`);
       }
     } catch (err) {
       lastErr = err;
       if (attempt < maxRetries && /429|timeout|abort|fetch failed|50\d/i.test(String(err?.message || ''))) {
-        const waitMs = 500 * (2 ** attempt) + Math.floor(Math.random() * 250);
+        const waitMs = Math.min(9000, 1400 * (2 ** attempt) + Math.floor(Math.random() * 350));
+        if (/429/.test(String(err?.message || ''))) {
+          globalHlRateLimitUntil = Math.max(globalHlRateLimitUntil, Date.now() + waitMs);
+        }
         await new Promise(r => setTimeout(r, waitMs));
         continue;
       }
@@ -685,25 +722,27 @@ let inFlightMids = null;
 
 async function fetchHlMids(force = false) {
   const now = Date.now();
-  if (!force && midsCache.map.size > 0 && now - midsCache.fetchedAt < 3000) {
+  if (!force && midsCache.map.size > 0 && now - midsCache.fetchedAt < 5000) {
     return midsCache.map;
   }
   if (inFlightMids) return inFlightMids;
 
   inFlightMids = (async () => {
     try {
-      const mainMids = await hlInfoPost({ type: 'allMids' });
-      const xyzMids = await hlInfoPost({ type: 'allMids', dex: 'xyz' }).catch(() => ({}));
-      const map = new Map();
+      const mainMids = await hlInfoPost({ type: 'allMids' }).catch(() => null);
+      const xyzMids = await hlInfoPost({ type: 'allMids', dex: 'xyz' }).catch(() => null);
+      // 이전 정상 캐시 기반으로 병합하여 일시 429 시 xyz:* 가격이 0으로 초기화되는 현상 원천 방지
+      const map = new Map(midsCache.map);
+      let updated = 0;
       for (const [k, v] of Object.entries(mainMids || {})) {
         const p = Number(v);
-        if (Number.isFinite(p) && p > 0) map.set(k, p);
+        if (Number.isFinite(p) && p > 0) { map.set(k, p); updated += 1; }
       }
       for (const [k, v] of Object.entries(xyzMids || {})) {
         const p = Number(v);
-        if (Number.isFinite(p) && p > 0) map.set(k, p);
+        if (Number.isFinite(p) && p > 0) { map.set(k, p); updated += 1; }
       }
-      if (map.size > 0) {
+      if (updated > 0) {
         midsCache = { fetchedAt: Date.now(), map };
       }
       return midsCache.map.size > 0 ? midsCache.map : map;
@@ -718,7 +757,10 @@ async function fetchHlMids(force = false) {
   return inFlightMids;
 }
 
-async function fetchHlCandles(symbolOrCoin, interval = '15m', limit = 120) {
+const candleCache = new Map(); // key: `${coin}:${interval}` -> { fetchedAt, bars }
+const inFlightCandles = new Map();
+
+async function fetchHlCandles(symbolOrCoin, interval = '15m', limit = 120, opts = {}) {
   const entry = resolveOptionBEntry(symbolOrCoin);
   const coin = entry ? entry.hlCoin : String(symbolOrCoin || '').trim();
   const intervalMsMap = {
@@ -731,24 +773,73 @@ async function fetchHlCandles(symbolOrCoin, interval = '15m', limit = 120) {
     '4h': 14400e3,
     '1d': 86400e3
   };
-  const stepMs = intervalMsMap[interval] || 900e3;
-  const endTime = Date.now();
-  const startTime = endTime - stepMs * (limit + 5);
+  const freshTtlMap = {
+    '15m': 45e3,
+    '1h': 25 * 60e3,
+    '4h': 45 * 60e3,
+    '1d': 90 * 60e3
+  };
+  const staleMaxMap = {
+    '15m': 5 * 60e3,
+    '1h': 4 * 60 * 60e3,
+    '4h': 8 * 60 * 60e3,
+    '1d': 24 * 60 * 60e3
+  };
 
-  const raw = await hlInfoPost({
-    type: 'candleSnapshot',
-    req: { coin, interval, startTime, endTime }
-  });
-  if (!Array.isArray(raw)) return [];
-  return raw.slice(-limit).map(c => ({
-    openTime: Number(c.t),
-    closeTime: Number(c.T),
-    open: Number(c.o),
-    high: Number(c.h),
-    low: Number(c.l),
-    close: Number(c.c),
-    volume: Number(c.v)
-  }));
+  const cacheKey = `${coin}:${interval}`;
+  const now = Date.now();
+  const freshTtl = freshTtlMap[interval] || 30e3;
+  const staleMax = staleMaxMap[interval] || 3 * 60e3;
+  const cached = candleCache.get(cacheKey);
+  if (!opts.force && cached && cached.bars.length >= Math.min(limit, 22) && (now - cached.fetchedAt) < freshTtl) {
+    return cached.bars.slice(-limit);
+  }
+  if (!opts.force && inFlightCandles.has(cacheKey)) {
+    const bars = await inFlightCandles.get(cacheKey);
+    return bars.slice(-limit);
+  }
+
+  const job = (async () => {
+    try {
+      const stepMs = intervalMsMap[interval] || 900e3;
+      const endTime = Date.now();
+      const fetchLimit = Math.max(limit, interval === '15m' ? 60 : interval === '1h' ? 60 : 30);
+      const startTime = endTime - stepMs * (fetchLimit + 4);
+
+      const raw = await hlInfoPost({
+        type: 'candleSnapshot',
+        req: { coin, interval, startTime, endTime }
+      });
+      if (!Array.isArray(raw) || raw.length === 0) {
+        if (cached && (Date.now() - cached.fetchedAt) < staleMax) {
+          return cached.bars;
+        }
+        return [];
+      }
+      const parsed = raw.slice(-fetchLimit).map(c => ({
+        openTime: Number(c.t),
+        closeTime: Number(c.T),
+        open: Number(c.o),
+        high: Number(c.h),
+        low: Number(c.l),
+        close: Number(c.c),
+        volume: Number(c.v)
+      }));
+      candleCache.set(cacheKey, { fetchedAt: Date.now(), bars: parsed });
+      return parsed;
+    } catch (err) {
+      if (cached && (Date.now() - cached.fetchedAt) < staleMax) {
+        return cached.bars;
+      }
+      throw err;
+    } finally {
+      inFlightCandles.delete(cacheKey);
+    }
+  })();
+
+  inFlightCandles.set(cacheKey, job);
+  const resBars = await job;
+  return resBars.slice(-limit);
 }
 
 function normalizeClearinghousePositions(chState, dexName) {
@@ -792,7 +883,7 @@ async function fetchHlAccountState(overrideAddress = null, opts = {}) {
 
   const now = Date.now();
   const cached = accountStateCache.get(user);
-  if (!opts.force && cached && now - cached.fetchedAt < 10000) {
+  if (!opts.force && cached && now - cached.fetchedAt < 15000) {
     return cached.data;
   }
   if (!opts.force && inFlightAccount.has(user)) {
@@ -922,7 +1013,7 @@ async function fetchHlUserFills(overrideAddress = null, limit = 120, opts = {}) 
   }
   const now = Date.now();
   const cached = fillsCache.get(user);
-  if (!opts.force && cached && now - cached.fetchedAt < 30000) {
+  if (!opts.force && cached && now - cached.fetchedAt < 60000) {
     return cached.data;
   }
   if (!opts.force && inFlightFills.has(user)) {

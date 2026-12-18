@@ -167,19 +167,23 @@ function computeAdx14(bars, period = 14) {
 }
 
 const htfCandleCache = new Map(); // hlCoin -> { fetchedAt, h1Bars, d1Bars }
-const HTF_CACHE_TTL_MS = 10 * 60 * 1000;
+const HTF_CACHE_TTL_MS = 25 * 60 * 1000;
 
 async function fetchHlHtfRegime(hlCoin, liveMarkPrice = 0) {
   const now = Date.now();
   let cached = htfCandleCache.get(hlCoin);
   if (!cached || now - cached.fetchedAt > HTF_CACHE_TTL_MS) {
-    const [h1Raw, d1Raw] = await Promise.all([
-      hl.fetchHlCandles(hlCoin, '1h', 80),
-      hl.fetchHlCandles(hlCoin, '1d', 35)
-    ]);
-    if (h1Raw.length >= 55 && d1Raw.length >= 22) {
-      cached = { fetchedAt: now, h1Bars: h1Raw, d1Bars: d1Raw };
-      htfCandleCache.set(hlCoin, cached);
+    try {
+      // 429 버스트 방지를 위해 1h -> 1d 순차 조회 (글로벌 페이서 + 장기 캐시)
+      const h1Raw = await hl.fetchHlCandles(hlCoin, '1h', 60);
+      const d1Raw = await hl.fetchHlCandles(hlCoin, '1d', 30);
+      if (h1Raw.length >= 50 && d1Raw.length >= 22) {
+        cached = { fetchedAt: Date.now(), h1Bars: h1Raw, d1Bars: d1Raw };
+        htfCandleCache.set(hlCoin, cached);
+      }
+    } catch (err) {
+      if (!cached) throw err;
+      // 기존 HTF 캐시가 있으면 일시 429 시 직전 정상 캐시 유지
     }
   }
   if (!cached) {
@@ -254,144 +258,178 @@ async function fetchHlHtfRegime(hlCoin, liveMarkPrice = 0) {
 }
 
 // ============================================================================
-// 2. 11대 정예 유니버스 스캔 (agents.js 검증 엔진 100% 재사용)
+// 2. 11대 정예 유니버스 스캔 (agents.js 검증 엔진 100% 재사용 · 순차 페이싱 429 제로)
 // ============================================================================
+let inFlightUniverseScan = null;
+
 async function scanHyperliquidUniverse(opts = {}) {
+  if (inFlightUniverseScan) return inFlightUniverseScan;
+  inFlightUniverseScan = _scanHyperliquidUniverseImpl(opts).finally(() => {
+    inFlightUniverseScan = null;
+  });
+  return inFlightUniverseScan;
+}
+
+async function _scanHyperliquidUniverseImpl(opts = {}) {
   const refDate = opts.refDate || new Date();
   const sessionInfo = hl.getHlGoldenSessionInfo(refDate);
   const defenseMode = agents.normalizeDefenseMode(opts.defenseMode || hlRuntime.defenseMode || 'balanced');
   const trendEngineEnabled = opts.trendEngineEnabled !== undefined ? Boolean(opts.trendEngineEnabled) : Boolean(hlRuntime.trendEngineEnabled);
+  const skipInactiveSessions = Boolean(opts.skipInactiveSessions) && !opts.forceAll;
+
+  const prevRadarByCoin = new Map();
+  for (const row of (hlRuntime.lastRadar || [])) {
+    if (row?.hlCoin) prevRadarByCoin.set(row.hlCoin, row);
+  }
 
   const mids = await hl.fetchHlMids();
   const candidates = [];
   const radar = [];
 
-  // Rate limit(429) 방지를 위해 2종목씩 350ms 간격으로 부드럽게 조회
-  for (let i = 0; i < HL_UNIVERSE.length; i += 2) {
-    if (i > 0) await new Promise(r => setTimeout(r, 350));
-    const batch = HL_UNIVERSE.slice(i, i + 2);
-    const batchResults = await Promise.all(batch.map(async (item) => {
-      const markPrice = Number(mids.get(item.hlCoin) || 0);
-      const shCheck = hl.isHlSymbolAllowedNow(item.symbol, 'STOPHUNT', refDate);
-      const pbCheck = hl.isHlSymbolAllowedNow(item.symbol, 'TREND_PB', refDate);
+  // Render 공유 IP 429 방지를 위해 1종목씩 순차 조회 (1h/1d는 25~90분 캐시로 평상시 15m 1콜만 발생)
+  for (const item of HL_UNIVERSE) {
+    const markPrice = Number(mids.get(item.hlCoin) || 0);
+    const shCheck = hl.isHlSymbolAllowedNow(item.symbol, 'STOPHUNT', refDate);
+    const pbCheck = hl.isHlSymbolAllowedNow(item.symbol, 'TREND_PB', refDate);
+    const prevRow = prevRadarByCoin.get(item.hlCoin) || null;
 
-      try {
-        const [m15Raw, htfInfo] = await Promise.all([
-          hl.fetchHlCandles(item.hlCoin, '15m', 68),
-          fetchHlHtfRegime(item.hlCoin, markPrice)
-        ]);
-        if (!m15Raw || m15Raw.length < 30) {
-          return {
-            radarRow: {
-              symbol: item.symbol, hlCoin: item.hlCoin, name: item.name, sector: item.sector,
-              priorityRank: item.priorityRank, maxLev: item.maxLev, markPrice,
-              htfScore: 0, adx1h: 0, regimeName: '캔들 부족', shAllowed: shCheck.allowed, pbAllowed: pbCheck.allowed,
-              decision: 'WAIT', strategyType: null, reason: '15m 캔들 부족'
-            },
-            candidate: null
-          };
-        }
+    if (skipInactiveSessions && !shCheck.allowed && !pbCheck.allowed) {
+      radar.push({
+        symbol: item.symbol,
+        hlCoin: item.hlCoin,
+        name: item.name,
+        sector: item.sector,
+        priorityRank: item.priorityRank,
+        maxLev: item.maxLev,
+        markPrice: markPrice || prevRow?.markPrice || 0,
+        htfScore: prevRow?.htfScore ?? 0,
+        adx1h: prevRow?.adx1h ?? 0,
+        regimeName: prevRow?.regimeName || '휴식 대기',
+        trendRegime: prevRow?.trendRegime || 'VOLATILE_CHOP',
+        shAllowed: false,
+        pbAllowed: false,
+        decision: 'WAIT',
+        strategyType: null,
+        reason: shCheck.reason || pbCheck.reason || '비허용 세션 대기'
+      });
+      continue;
+    }
 
-        const candles = m15Raw.map(c => ({
-          time: c.openTime,
-          open: c.open,
-          high: c.high,
-          low: c.low,
-          close: c.close,
-          volume: c.volume
-        }));
-
-        const varInfoLike = markPrice > 0
-          ? { markPrice, bidPrice: markPrice, askPrice: markPrice, spreadBps: 2 }
-          : null;
-
-        // agents.js의 sessionInfo 인터페이스에 Hyperliquid 황금 스케줄을 정확히 매핑
-        const adaptedSession = {
-          nyTimeStr: sessionInfo.utcTimeStr,
-          kstTimeStr: sessionInfo.kstTimeStr,
-          isWeekend: !(shCheck.allowed || pbCheck.allowed),
-          isKoreaWeekend: false,
-          isNyPreOpenKillzone: shCheck.allowed,
-          isKoreaOpenKillzone: false,
-          isNyOpenBellTransition: false,
-          isLondonOpenZone: false,
-          isActiveHours: pbCheck.allowed,
-          sessionLabel: sessionInfo.sessionLabel
-        };
-
-        const cand = agents.analyzeStopHuntCandidate(
-          { ...item, varTicker: item.symbol },
-          candles,
-          `Hyperliquid (${item.hlCoin})`,
-          adaptedSession,
-          varInfoLike,
-          htfInfo,
-          defenseMode
-        );
-        cand.hlCoin = item.hlCoin;
-        cand.isCrypto = item.isCrypto;
-        cand.maxLev = item.maxLev;
-        cand.isWeekend = !(shCheck.allowed || pbCheck.allowed);
-        cand.isNyPreOpenKillzone = shCheck.allowed;
-        cand.isKoreaOpenKillzone = false;
-
-        // 종목별 황금 스케줄 이중 보장: 허용되지 않은 엔진은 명확히 잠금
-        if (!pbCheck.allowed && cand.trendPullback) {
-          cand.trendPullback.triggered = false;
-          cand.trendPullback.eligibleSession = false;
-          cand.trendPullback.reason = pbCheck.reason;
-        }
-        // Hyperliquid 레버리지 규칙 적용 (SH: 종목별 거래소 최대레버 + 청산방지 가드 65/손절폭%, PB: 리스크고정 5~20x / 저배율 10x 풀)
-        const shStopDistPct = (cand.priceUsd > 0 && cand.stopPriceUsd > 0)
-          ? (Math.abs(cand.priceUsd - cand.stopPriceUsd) / cand.priceUsd) * 100
-          : 0;
-        cand.leverage = hl.clampEffectiveLeverage(item.maxLev, { maxLeverage: item.maxLev }, 'STOPHUNT', shStopDistPct);
-        if (cand.trendPullback) {
-          const pbStopDistPct = (cand.trendPullback.entryPriceUsd > 0 && cand.trendPullback.stopPriceUsd > 0)
-            ? (Math.abs(cand.trendPullback.entryPriceUsd - cand.trendPullback.stopPriceUsd) / cand.trendPullback.entryPriceUsd) * 100
-            : 0;
-          cand.trendPullback.leverage = hl.clampEffectiveLeverage(cand.trendPullback.leverage || 15, { maxLeverage: item.maxLev }, 'TREND_PB', pbStopDistPct);
-        }
-
-        return {
-          radarRow: {
-            symbol: item.symbol,
-            hlCoin: item.hlCoin,
-            name: item.name,
-            sector: item.sector,
-            priorityRank: item.priorityRank,
-            maxLev: item.maxLev,
-            markPrice: markPrice || cand.priceUsd,
-            htfScore: htfInfo?.score ?? 0,
-            adx1h: htfInfo?.adx1h ?? 0,
-            regimeName: htfInfo?.regimeName || '중립',
-            trendRegime: htfInfo?.trendRegime || 'VOLATILE_CHOP',
-            shAllowed: shCheck.allowed,
-            pbAllowed: pbCheck.allowed,
-            huntMovePct: cand.huntMovePct,
-            direction: cand.direction,
-            decision: 'WAIT',
-            strategyType: null,
-            reason: ''
-          },
-          candidate: cand
-        };
-      } catch (err) {
-        return {
-          radarRow: {
-            symbol: item.symbol, hlCoin: item.hlCoin, name: item.name, sector: item.sector,
-            priorityRank: item.priorityRank, maxLev: item.maxLev, markPrice,
-            htfScore: 0, adx1h: 0, regimeName: '조회 오류', shAllowed: shCheck.allowed, pbAllowed: pbCheck.allowed,
-            decision: 'ERR', strategyType: null, reason: err.message
-          },
-          candidate: null
-        };
+    try {
+      const m15Raw = await hl.fetchHlCandles(item.hlCoin, '15m', 60);
+      const htfInfo = await fetchHlHtfRegime(item.hlCoin, markPrice);
+      if (!m15Raw || m15Raw.length < 30) {
+        radar.push({
+          symbol: item.symbol, hlCoin: item.hlCoin, name: item.name, sector: item.sector,
+          priorityRank: item.priorityRank, maxLev: item.maxLev, markPrice: markPrice || prevRow?.markPrice || 0,
+          htfScore: htfInfo?.score ?? prevRow?.htfScore ?? 0,
+          adx1h: htfInfo?.adx1h ?? prevRow?.adx1h ?? 0,
+          regimeName: htfInfo?.regimeName || '캔들 부족', shAllowed: shCheck.allowed, pbAllowed: pbCheck.allowed,
+          decision: 'WAIT', strategyType: null, reason: '15m 캔들 부족'
+        });
+        continue;
       }
-    }));
 
-    for (const r of batchResults) {
-      radar.push(r.radarRow);
-      if (r.candidate) candidates.push(r.candidate);
+      const candles = m15Raw.map(c => ({
+        time: c.openTime,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+        volume: c.volume
+      }));
+
+      const varInfoLike = markPrice > 0
+        ? { markPrice, bidPrice: markPrice, askPrice: markPrice, spreadBps: 2 }
+        : null;
+
+      // agents.js의 sessionInfo 인터페이스에 Hyperliquid 황금 스케줄을 정확히 매핑
+      const adaptedSession = {
+        nyTimeStr: sessionInfo.utcTimeStr,
+        kstTimeStr: sessionInfo.kstTimeStr,
+        isWeekend: !(shCheck.allowed || pbCheck.allowed),
+        isKoreaWeekend: false,
+        isNyPreOpenKillzone: shCheck.allowed,
+        isKoreaOpenKillzone: false,
+        isNyOpenBellTransition: false,
+        isLondonOpenZone: false,
+        isActiveHours: pbCheck.allowed,
+        sessionLabel: sessionInfo.sessionLabel
+      };
+
+      const cand = agents.analyzeStopHuntCandidate(
+        { ...item, varTicker: item.symbol },
+        candles,
+        `Hyperliquid (${item.hlCoin})`,
+        adaptedSession,
+        varInfoLike,
+        htfInfo,
+        defenseMode
+      );
+      cand.hlCoin = item.hlCoin;
+      cand.isCrypto = item.isCrypto;
+      cand.maxLev = item.maxLev;
+      cand.isWeekend = !(shCheck.allowed || pbCheck.allowed);
+      cand.isNyPreOpenKillzone = shCheck.allowed;
+      cand.isKoreaOpenKillzone = false;
+
+      // 종목별 황금 스케줄 이중 보장: 허용되지 않은 엔진은 명확히 잠금
+      if (!pbCheck.allowed && cand.trendPullback) {
+        cand.trendPullback.triggered = false;
+        cand.trendPullback.eligibleSession = false;
+        cand.trendPullback.reason = pbCheck.reason;
+      }
+      // Hyperliquid 레버리지 규칙 적용 (SH: 종목별 거래소 최대레버 + 청산방지 가드 65/손절폭%, PB: 리스크고정 5~20x / 저배율 10x 풀)
+      const shStopDistPct = (cand.priceUsd > 0 && cand.stopPriceUsd > 0)
+        ? (Math.abs(cand.priceUsd - cand.stopPriceUsd) / cand.priceUsd) * 100
+        : 0;
+      cand.leverage = hl.clampEffectiveLeverage(item.maxLev, { maxLeverage: item.maxLev }, 'STOPHUNT', shStopDistPct);
+      if (cand.trendPullback) {
+        const pbStopDistPct = (cand.trendPullback.entryPriceUsd > 0 && cand.trendPullback.stopPriceUsd > 0)
+          ? (Math.abs(cand.trendPullback.entryPriceUsd - cand.trendPullback.stopPriceUsd) / cand.trendPullback.entryPriceUsd) * 100
+          : 0;
+        cand.trendPullback.leverage = hl.clampEffectiveLeverage(cand.trendPullback.leverage || 15, { maxLeverage: item.maxLev }, 'TREND_PB', pbStopDistPct);
+      }
+
+      radar.push({
+        symbol: item.symbol,
+        hlCoin: item.hlCoin,
+        name: item.name,
+        sector: item.sector,
+        priorityRank: item.priorityRank,
+        maxLev: item.maxLev,
+        markPrice: markPrice || cand.priceUsd,
+        htfScore: htfInfo?.score ?? 0,
+        adx1h: htfInfo?.adx1h ?? 0,
+        regimeName: htfInfo?.regimeName || '중립',
+        trendRegime: htfInfo?.trendRegime || 'VOLATILE_CHOP',
+        shAllowed: shCheck.allowed,
+        pbAllowed: pbCheck.allowed,
+        huntMovePct: cand.huntMovePct,
+        direction: cand.direction,
+        decision: 'WAIT',
+        strategyType: null,
+        reason: ''
+      });
+      candidates.push(cand);
+    } catch (err) {
+      radar.push({
+        symbol: item.symbol,
+        hlCoin: item.hlCoin,
+        name: item.name,
+        sector: item.sector,
+        priorityRank: item.priorityRank,
+        maxLev: item.maxLev,
+        markPrice: markPrice || prevRow?.markPrice || 0,
+        htfScore: prevRow?.htfScore ?? 0,
+        adx1h: prevRow?.adx1h ?? 0,
+        regimeName: prevRow?.regimeName || '조회 오류',
+        shAllowed: shCheck.allowed,
+        pbAllowed: pbCheck.allowed,
+        decision: 'ERR',
+        strategyType: null,
+        reason: err.message
+      });
     }
   }
 
@@ -463,11 +501,11 @@ async function scanHyperliquidUniverse(opts = {}) {
 let hlScanBusy = false;
 const enteringHlCoins = new Set();
 
-async function runHyperliquidScanAndTrade(triggerSource = '자동 스캔', notifyFn = null) {
+async function runHyperliquidScanAndTrade(triggerSource = '자동 스캔', notifyFn = null, scanOpts = {}) {
   if (hlScanBusy) return { ok: false, skipped: true, reason: '이미 스캔 진행 중' };
   hlScanBusy = true;
   try {
-    const scan = await scanHyperliquidUniverse();
+    const scan = await scanHyperliquidUniverse(scanOpts);
     const modeLabel = agents.DEFENSE_MODES[scan.defenseMode]?.shortLabel || scan.defenseMode;
     addHlLog('SCAN', `[${triggerSource}] 11대 정예 스캔 — 통과 ${scan.passedCount}건 / 대기 ${scan.rejectedCount}건 | 방어:${modeLabel} | ${scan.sessionInfo.sessionLabel}`);
 

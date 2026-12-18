@@ -1952,11 +1952,11 @@ if (IS_HL_VENUE) {
       hlScanTick += 1;
       const s = hlLive.getHlGoldenSessionInfo();
       if (s.allowStopHunt) {
-        await hlEngine.runHyperliquidScanAndTrade(`${s.sessionTag} 1분 자동스캔`, sendTelegramNotification);
+        await hlEngine.runHyperliquidScanAndTrade(`${s.sessionTag} 1분 자동스캔`, sendTelegramNotification, { skipInactiveSessions: true });
       } else if (s.allowTrendPbAny && (hlScanTick % 3 === 0)) {
-        await hlEngine.runHyperliquidScanAndTrade(`${s.sessionTag} 3분 자동스캔`, sendTelegramNotification);
+        await hlEngine.runHyperliquidScanAndTrade(`${s.sessionTag} 3분 자동스캔`, sendTelegramNotification, { skipInactiveSessions: true });
       } else if (hlScanTick % 15 === 0) {
-        await hlEngine.scanHyperliquidUniverse();
+        await hlEngine.scanHyperliquidUniverse({ forceAll: true });
       }
     } catch {}
   }, 60 * 1000);
@@ -2647,7 +2647,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/hl/scan' && req.method === 'POST') {
     try {
-      const out = await hlEngine.runHyperliquidScanAndTrade('수동 스캔', sendTelegramNotification);
+      const out = await hlEngine.runHyperliquidScanAndTrade('수동 스캔', sendTelegramNotification, { forceAll: true });
       return sendJson(res, 200, out);
     } catch (err) {
       return sendJson(res, 500, { ok: false, error: err.message });
@@ -2751,8 +2751,8 @@ function startServer(port = 3000) {
 
     if (IS_HL_VENUE) {
       setTimeout(() => {
-        hlEngine.scanHyperliquidUniverse().catch(() => {});
-      }, 1500);
+        hlEngine.scanHyperliquidUniverse({ forceAll: true }).catch(() => {});
+      }, 4500);
     } else if (!state.desks.memecoin.lastVetResults?.length) {
       setTimeout(() => {
         executeStopHuntScan('초기 스캔').catch(() => {});
