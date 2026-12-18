@@ -800,16 +800,21 @@ async function fetchHlAccountState(overrideAddress = null, opts = {}) {
 
   const job = (async () => {
     try {
-      // userAbstraction은 10분 캐시 (호출량 절감)
+      // userAbstraction은 성공 응답일 때만 10분 캐시 (429 실패 폴백을 절대 캐시하지 않음!)
       let absEntry = abstractionCache.get(user);
       if (!absEntry || now - absEntry.fetchedAt > 10 * 60e3) {
-        const rawAbs = await hlInfoPost({ type: 'userAbstraction', user }).catch(() => absEntry?.mode || 'default');
-        const mode = typeof rawAbs === 'string' ? rawAbs : String(rawAbs?.mode || rawAbs?.abstraction || 'default');
-        absEntry = { fetchedAt: Date.now(), mode };
-        abstractionCache.set(user, absEntry);
+        try {
+          const rawAbs = await hlInfoPost({ type: 'userAbstraction', user });
+          const mode = typeof rawAbs === 'string' ? rawAbs : String(rawAbs?.mode || rawAbs?.abstraction || '');
+          if (mode) {
+            absEntry = { fetchedAt: Date.now(), mode };
+            abstractionCache.set(user, absEntry);
+          }
+        } catch {
+          // 일시 429 시 캐시 저장 금지 (다음 조회에서 즉시 재시도)
+        }
       }
-      const abstractionMode = absEntry.mode;
-      const isUnified = /unified|portfolio/i.test(abstractionMode);
+      const rawAbsMode = absEntry?.mode || 'unknown';
 
       // 429 버스트 방지를 위해 2개씩 순차 웨이브로 부드럽게 조회
       const [spotCh, mainCh] = await Promise.all([
@@ -835,6 +840,15 @@ async function fetchHlAccountState(overrideAddress = null, opts = {}) {
       const xyzEq = Number(xyzCh?.marginSummary?.accountValue || 0);
       const xyzWithdrawable = Number(xyzCh?.withdrawable || 0);
       const xyzMarginUsed = Number(xyzCh?.marginSummary?.totalMarginUsed || 0);
+
+      // userAbstraction 일시 조회 실패 시에도 Spot USDC만 존재하고 Perp 잔고가 0이면 통합계좌로 안전 추론
+      const isUnified = /unified|portfolio/i.test(rawAbsMode) || (rawAbsMode === 'unknown' && spotUsdcTotal > 0 && mainEq === 0 && xyzEq === 0);
+      const abstractionMode = isUnified && rawAbsMode === 'unknown' ? 'unifiedAccount' : (rawAbsMode === 'unknown' ? 'default' : rawAbsMode);
+
+      // 통합계좌인데 spotCh가 일시 429로 null이면 이전 정상 캐시 유지 (0불 오표시 방지)
+      if (isUnified && !spotCh && !opts.force && cached?.data?.totalEquityUsd > 0) {
+        return cached.data;
+      }
 
       const mainPos = normalizeClearinghousePositions(mainCh, 'main');
       const xyzPos = normalizeClearinghousePositions(xyzCh, 'xyz');
