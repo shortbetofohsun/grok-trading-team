@@ -48,6 +48,9 @@ const {
   executeLiveStopHuntClose,
   executeLiveRoundtripTest
 } = require('./variationalLive');
+const hlLive = require('./hyperliquidLive');
+const hlEngine = require('./hyperliquidEngine');
+const IS_HL_VENUE = hlLive.getHlEnvConfig().isHyperliquidVenue;
 
 const DATA_DIR = path.join(__dirname, 'data');
 const STATE_FILE = path.join(DATA_DIR, 'desk_state.json');
@@ -1930,38 +1933,67 @@ async function pollVariationalPriceAlerts() {
   }
 }
 
-// 3초 주기 Variational DEX 지정가 감시 + 열린 10x 포지션 실시간 익절/손절 감시 루프
-setInterval(pollVariationalPriceAlerts, 3000);
-setTimeout(pollVariationalPriceAlerts, 500);
+if (IS_HL_VENUE) {
+  // ============================================================================
+  // [Hyperliquid 24/7 무인 클라우드 루프]
+  //  - 3초 주기 실시간 트레일링 감시 & 15초 거래소 실포지션 동기화
+  //  - 24시간 정예 황금 스케줄 자동 스캔 (킬존/심야SH 1분 · 아시아/주말PB 3분 · 휴식 15분 레이더 갱신)
+  // ============================================================================
+  setInterval(() => {
+    hlEngine.pollHyperliquidMonitor(sendTelegramNotification).catch(() => {});
+  }, 3000);
+  setTimeout(() => {
+    hlEngine.pollHyperliquidMonitor(sendTelegramNotification).catch(() => {});
+  }, 1200);
 
-// 미장/한국장 킬존(1분 주기) & 런던/미장 활성 추세장(3분 주기 · 정배 추세눌림 A+ 15분 마감봉 포착) 자동 스캔 루프
-let activeScanTick = 0;
-setInterval(async () => {
-  try {
-    activeScanTick += 1;
-    const sInfo = getStopHuntSessionInfo();
-    const defCfg = getDefenseConfig();
-    const isKillzone = sInfo.isNyPreOpenKillzone;
-    if (isKillzone && state.routines.scan15mEnabled) {
-      await executeStopHuntScan('미장 킬존 1분 자동스캔');
-    } else if (!sInfo.isWeekend && sInfo.isActiveHours && defCfg.trendEngineEnabled && state.routines.scan15mEnabled && (activeScanTick % 3 === 0)) {
-      await executeStopHuntScan('런던/미장 추세눌림 A+ 3분 자동스캔');
+  let hlScanTick = 0;
+  setInterval(async () => {
+    try {
+      hlScanTick += 1;
+      const s = hlLive.getHlGoldenSessionInfo();
+      if (s.allowStopHunt) {
+        await hlEngine.runHyperliquidScanAndTrade(`${s.sessionTag} 1분 자동스캔`, sendTelegramNotification);
+      } else if (s.allowTrendPbAny && (hlScanTick % 3 === 0)) {
+        await hlEngine.runHyperliquidScanAndTrade(`${s.sessionTag} 3분 자동스캔`, sendTelegramNotification);
+      } else if (hlScanTick % 15 === 0) {
+        await hlEngine.scanHyperliquidUniverse();
+      }
+    } catch {}
+  }, 60 * 1000);
+} else {
+  // 3초 주기 Variational DEX 지정가 감시 + 열린 10x 포지션 실시간 익절/손절 감시 루프
+  setInterval(pollVariationalPriceAlerts, 3000);
+  setTimeout(pollVariationalPriceAlerts, 500);
+
+  // 미장 킬존(1분 주기) & 런던/미장 활성 추세장(3분 주기 · 정배 추세눌림 A+ 15분 마감봉 포착) 자동 스캔 루프
+  let activeScanTick = 0;
+  setInterval(async () => {
+    try {
+      activeScanTick += 1;
+      const sInfo = getStopHuntSessionInfo();
+      const defCfg = getDefenseConfig();
+      const isKillzone = sInfo.isNyPreOpenKillzone;
+      if (isKillzone && state.routines.scan15mEnabled) {
+        await executeStopHuntScan('미장 킬존 1분 자동스캔');
+      } else if (!sInfo.isWeekend && sInfo.isActiveHours && defCfg.trendEngineEnabled && state.routines.scan15mEnabled && (activeScanTick % 3 === 0)) {
+        await executeStopHuntScan('런던/미장 추세눌림 A+ 3분 자동스캔');
+      }
+    } catch {}
+  }, 60 * 1000);
+
+  // 5분 10x 포지션 점검 / 15분 스탑헌팅 스캔
+  setInterval(async () => {
+    if (state.routines.risk5mEnabled) {
+      await executeStopHuntRiskCheck('5분 자동 점검');
     }
-  } catch {}
-}, 60 * 1000);
+  }, 5 * 60 * 1000);
 
-// 5분 10x 포지션 점검 / 15분 스탑헌팅 스캔
-setInterval(async () => {
-  if (state.routines.risk5mEnabled) {
-    await executeStopHuntRiskCheck('5분 자동 점검');
-  }
-}, 5 * 60 * 1000);
-
-setInterval(async () => {
-  if (state.routines.scan15mEnabled) {
-    await executeStopHuntScan('15분 자동 스캔');
-  }
-}, 15 * 60 * 1000);
+  setInterval(async () => {
+    if (state.routines.scan15mEnabled) {
+      await executeStopHuntScan('15분 자동 스캔');
+    }
+  }, 15 * 60 * 1000);
+}
 
 // ============================================================================
 // 5. HTTP 서버 및 API 라우터
@@ -2583,8 +2615,99 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, status: getUnifiedLiveStatus() });
   }
 
-  // 11) 정적 파일 서빙
-  let filePath = pathname === '/' ? path.join(PUBLIC_DIR, 'index.html') : path.join(PUBLIC_DIR, pathname);
+  // 10-B) 초경량 헬스체크 & Hyperliquid 24/7 실계좌 대시보드 API
+  if (pathname === '/healthz' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, venue: IS_HL_VENUE ? 'hyperliquid' : 'variational', ts: Date.now() });
+  }
+
+  if (pathname === '/api/hl/dashboard' && req.method === 'GET') {
+    try {
+      const payload = await hlEngine.getHlDashboardPayload();
+      return sendJson(res, 200, payload);
+    } catch (err) {
+      return sendJson(res, 500, { ok: false, error: err.message });
+    }
+  }
+
+  if (pathname === '/api/hl/toggle' && req.method === 'POST') {
+    const body = await parseBody(req);
+    const enabled = hlEngine.setHlAutoTradeEnabled(Boolean(body.enabled));
+    return sendJson(res, 200, { ok: true, autoTradeEnabled: enabled });
+  }
+
+  if (pathname === '/api/hl/defense' && req.method === 'POST') {
+    const body = await parseBody(req);
+    const rt = hlEngine.setHlDefenseConfig({
+      mode: body.mode,
+      trendEngineEnabled: body.trendEngineEnabled,
+      maxSlots: body.maxSlots
+    });
+    return sendJson(res, 200, { ok: true, config: { defenseMode: rt.defenseMode, trendEngineEnabled: rt.trendEngineEnabled, maxSlots: rt.maxSlots } });
+  }
+
+  if (pathname === '/api/hl/scan' && req.method === 'POST') {
+    try {
+      const out = await hlEngine.runHyperliquidScanAndTrade('수동 스캔', sendTelegramNotification);
+      return sendJson(res, 200, out);
+    } catch (err) {
+      return sendJson(res, 500, { ok: false, error: err.message });
+    }
+  }
+
+  if (pathname === '/api/hl/close' && req.method === 'POST') {
+    try {
+      const body = await parseBody(req);
+      const hlCoin = String(body.hlCoin || body.symbol || '').trim();
+      if (!hlCoin) return sendJson(res, 400, { ok: false, error: 'hlCoin이 필요합니다.' });
+      const out = await hlLive.executeHlClose({ hlCoin, symbol: hlCoin });
+      const rt = hlEngine.getHlRuntimeState();
+      if (rt.trackedPositions?.[out.hlCoin]) delete rt.trackedPositions[out.hlCoin];
+      hlEngine.addHlLog('EXIT', `[수동 실전 청산] ${out.hlCoin} @ $${out.exitPriceUsd}`);
+      await sendTelegramNotification(`<b>[Hyperliquid 수동 청산 — ${out.hlCoin}]</b>\n\n• 청산가: $${out.exitPriceUsd}`, true).catch(() => null);
+      return sendJson(res, 200, out);
+    } catch (err) {
+      return sendJson(res, 500, { ok: false, error: err.message });
+    }
+  }
+
+  if (pathname === '/api/hl/close-all' && req.method === 'POST') {
+    try {
+      const out = await hlLive.executeHlCloseAll();
+      const rt = hlEngine.getHlRuntimeState();
+      rt.trackedPositions = {};
+      hlEngine.setHlAutoTradeEnabled(false);
+      hlEngine.addHlLog('EXIT', `[비상 전량 청산 완료] 청산 ${out.closedCount}건 · 취소 ${out.cancelledAssetCount}종목 · 자동매매 OFF`);
+      await sendTelegramNotification(`<b>[Hyperliquid 비상 전량 청산 완료]</b>\n\n• 청산: ${out.closedCount}건\n• 자동매매 마스터 스위치: OFF 전환`, true).catch(() => null);
+      return sendJson(res, 200, out);
+    } catch (err) {
+      return sendJson(res, 500, { ok: false, error: err.message });
+    }
+  }
+
+  if (pathname === '/api/hl/test-order' && req.method === 'POST') {
+    try {
+      const body = await parseBody(req);
+      const sym = String(body.symbol || 'BTC').trim();
+      const notional = Math.max(11, Math.min(25, Number(body.notionalUsd || 12)));
+      const out = await hlLive.executeHlRoundtripTest(sym, notional);
+      hlEngine.addHlLog('INFO', `[API 실전 왕복 테스트 성공] ${out.hlCoin} $${notional} 진입($${out.entryPriceUsd}) → 청산($${out.exitPriceUsd}) | 자산 $${out.equityAfterUsd}`);
+      return sendJson(res, 200, out);
+    } catch (err) {
+      hlEngine.addHlLog('INFO', `[API 실전 왕복 테스트 실패] ${err.message}`);
+      return sendJson(res, 500, { ok: false, error: err.message });
+    }
+  }
+
+  // 11) 정적 파일 서빙 (EXECUTION_VENUE=hyperliquid 시 기본 루트 '/' -> 실계좌 전용 public/hl.html!)
+  let targetRel = pathname;
+  if (pathname === '/') {
+    targetRel = IS_HL_VENUE ? 'hl.html' : 'index.html';
+  } else if (pathname === '/hl') {
+    targetRel = 'hl.html';
+  } else if (pathname === '/variational') {
+    targetRel = 'index.html';
+  }
+  const filePath = path.join(PUBLIC_DIR, targetRel);
   if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
     const ext = path.extname(filePath).toLowerCase();
     const mimeTypes = {
@@ -2617,11 +2740,20 @@ function startServer(port = 3000) {
     state.wmPort = actualPort;
     saveState();
     console.log(`================================================================`);
-    console.log(`⚡ Variational 30x 스탑헌팅 봇 (C1 트레일링 · 무중단 가드) v4.2`);
-    console.log(`🌐 주소: http://localhost:${actualPort}`);
+    if (IS_HL_VENUE) {
+      console.log(`⚡ Hyperliquid 24/7 실계좌 자동매매 봇 (11대 정예 · 4분할 · 듀얼 Pro-4)`);
+      console.log(`🌐 대시보드: http://localhost:${actualPort} (실계좌 직결)`);
+    } else {
+      console.log(`⚡ Variational 30x 스탑헌팅 봇 (C1 트레일링 · 무중단 가드) v4.2`);
+      console.log(`🌐 주소: http://localhost:${actualPort}`);
+    }
     console.log(`================================================================`);
 
-    if (!state.desks.memecoin.lastVetResults?.length) {
+    if (IS_HL_VENUE) {
+      setTimeout(() => {
+        hlEngine.scanHyperliquidUniverse().catch(() => {});
+      }, 1500);
+    } else if (!state.desks.memecoin.lastVetResults?.length) {
       setTimeout(() => {
         executeStopHuntScan('초기 스캔').catch(() => {});
       }, 1000);

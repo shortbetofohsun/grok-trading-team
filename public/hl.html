@@ -1,0 +1,616 @@
+<!DOCTYPE html>
+<html lang="ko" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hyperliquid 24/7 실계좌 자동매매 대시보드 · 11대 정예 듀얼 Pro-4</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" />
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            hlBg: '#070b0f',
+            hlCard: '#0e151d',
+            hlPanel: '#131d27',
+            hlBorder: '#1f2d3b',
+            hlMint: '#50e3c2',
+            hlGreen: '#10b981',
+            hlRed: '#f43f5e',
+            hlAmber: '#f59e0b'
+          }
+        }
+      }
+    };
+  </script>
+  <style>
+    body { background: #070b0f; color: #e2e8f0; font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Malgun Gothic', sans-serif; }
+    .mono { font-variant-numeric: tabular-nums; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #0b1118; }
+    ::-webkit-scrollbar-thumb { background: #263646; border-radius: 3px; }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+
+  <!-- Top Header -->
+  <header class="border-b border-hlBorder bg-hlCard/95 backdrop-blur sticky top-0 z-30">
+    <div class="max-w-[1600px] mx-auto px-4 lg:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-xl bg-hlMint/15 border border-hlMint/40 flex items-center justify-center text-hlMint">
+          <i class="fa-solid fa-bolt text-base"></i>
+        </div>
+        <div>
+          <div class="flex items-center gap-2">
+            <h1 class="text-sm lg:text-base font-bold text-white tracking-tight">Hyperliquid 24/7 실계좌 자동매매</h1>
+            <span id="networkBadge" class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-hlMint/15 text-hlMint border border-hlMint/30 uppercase">MAINNET</span>
+            <span id="abstractionBadge" class="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">계좌 확인 중...</span>
+          </div>
+          <div class="text-[11px] text-slate-400 mono flex items-center gap-2 mt-0.5">
+            <span id="walletAddrLabel">지갑 미연결</span>
+            <span>·</span>
+            <span id="kstClockLabel">--</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <button id="btnToggleAuto" onclick="toggleAutoTrade()" class="px-3.5 py-2 rounded-xl text-xs font-bold border transition flex items-center gap-2 bg-slate-800 border-slate-700 text-slate-300">
+          <span id="autoDot" class="w-2 h-2 rounded-full bg-slate-500"></span>
+          <span id="autoLabel">자동매매 OFF</span>
+        </button>
+        <button id="btnManualScan" onclick="triggerHlScan()" class="px-3 py-2 rounded-xl text-xs font-semibold bg-hlPanel hover:bg-hlBorder border border-hlBorder text-white transition">
+          <i class="fa-solid fa-radar mr-1.5 text-hlMint"></i>즉시 스캔
+        </button>
+        <button id="btnTestOrder" onclick="runMicroTest()" class="px-3 py-2 rounded-xl text-xs font-semibold bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 transition">
+          <i class="fa-solid fa-flask mr-1.5"></i>$12 테스트
+        </button>
+        <button id="btnPanicClose" onclick="panicCloseAll()" class="px-3 py-2 rounded-xl text-xs font-bold bg-hlRed/15 hover:bg-hlRed/30 border border-hlRed/40 text-rose-300 transition">
+          <i class="fa-solid fa-triangle-exclamation mr-1.5"></i>비상 전량청산
+        </button>
+        <a href="/variational" class="px-2.5 py-2 rounded-xl text-[11px] font-medium bg-slate-900 hover:bg-slate-800 border border-hlBorder text-slate-400 hover:text-slate-200 transition">
+          기존 Var
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class="flex-1 max-w-[1600px] w-full mx-auto px-4 lg:px-6 py-4 space-y-4">
+
+    <!-- Setup Warning Banner (shown only if API key / account missing or error) -->
+    <div id="setupBanner" class="hidden rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+      <div class="flex items-center gap-2.5">
+        <i class="fa-solid fa-key text-amber-400 text-sm"></i>
+        <span id="setupBannerText">Render 환경변수에 HL_ACCOUNT_ADDRESS 및 HL_API_PRIVATE_KEY를 등록하면 실제 Hyperliquid 계좌가 즉시 연동됩니다.</span>
+      </div>
+      <span class="mono text-[11px] text-amber-300/90">EXECUTION_VENUE=hyperliquid · HL_MAX_SLOTS=4</span>
+    </div>
+
+    <!-- Unified Account Tip Banner (shown if account is Standard instead of Unified) -->
+    <div id="unifiedWarnBanner" class="hidden rounded-2xl border border-sky-500/40 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-200 flex items-center gap-2.5">
+      <i class="fa-solid fa-circle-info text-sky-400"></i>
+      <span>현재 Hyperliquid 계정이 <b>Standard 모드</b>입니다. <code>xyz:CL · NVDA · GOLD · SOXL · XYZ100 · EWY</code>까지 하나의 USDC 잔고로 자동매매하려면 Hyperliquid 앱에서 <b>Unified Account(통합 계좌)</b>를 켜주세요!</span>
+    </div>
+
+    <!-- Session & Defense Strip -->
+    <section class="rounded-2xl border border-hlBorder bg-hlCard px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-2.5 text-xs">
+        <span id="sessionPill" class="px-2.5 py-1 rounded-lg font-bold bg-hlMint/15 text-hlMint border border-hlMint/30">세션 로딩 중</span>
+        <span id="sessionDesc" class="text-slate-300">--</span>
+      </div>
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <span class="text-slate-400 mr-1">HTF 방어:</span>
+        <div id="defenseBtnGroup" class="inline-flex rounded-xl bg-hlBg p-0.5 border border-hlBorder">
+          <button data-mode="balanced" onclick="setDefenseMode('balanced')" class="def-btn px-2.5 py-1 rounded-lg font-semibold transition">밸런스</button>
+          <button data-mode="adaptive" onclick="setDefenseMode('adaptive')" class="def-btn px-2.5 py-1 rounded-lg font-semibold transition">변동성적응</button>
+          <button data-mode="strict" onclick="setDefenseMode('strict')" class="def-btn px-2.5 py-1 rounded-lg font-semibold transition">엄격</button>
+          <button data-mode="off" onclick="setDefenseMode('off')" class="def-btn px-2.5 py-1 rounded-lg font-semibold transition">OFF</button>
+        </div>
+        <span id="slotRuleBadge" class="px-2.5 py-1 rounded-lg bg-hlPanel border border-hlBorder text-slate-300 mono text-[11px]">4분할 · 동방향2 · 크립토1 · SH≤18x</span>
+      </div>
+    </section>
+
+    <!-- 5 Real Account KPI Cards -->
+    <section class="grid grid-cols-2 lg:grid-cols-5 gap-3">
+      <div class="rounded-2xl border border-hlBorder bg-hlCard p-4">
+        <div class="text-[11px] text-slate-400 font-medium flex items-center justify-between">
+          <span>실제 총 자산 (USDC)</span>
+          <i class="fa-solid fa-wallet text-hlMint/70"></i>
+        </div>
+        <div id="kpiEquity" class="text-xl lg:text-2xl font-bold text-white mono mt-1.5">$--</div>
+        <div id="kpiEquitySub" class="text-[11px] text-slate-400 mono mt-1">Main -- · xyz --</div>
+      </div>
+
+      <div class="rounded-2xl border border-hlBorder bg-hlCard p-4">
+        <div class="text-[11px] text-slate-400 font-medium flex items-center justify-between">
+          <span>가용 증거금 (출금가능)</span>
+          <i class="fa-solid fa-coins text-sky-400/70"></i>
+        </div>
+        <div id="kpiWithdrawable" class="text-xl lg:text-2xl font-bold text-sky-300 mono mt-1.5">$--</div>
+        <div id="kpiSlotEst" class="text-[11px] text-slate-400 mono mt-1">1슬롯(1/4) ≈ $--</div>
+      </div>
+
+      <div class="rounded-2xl border border-hlBorder bg-hlCard p-4">
+        <div class="text-[11px] text-slate-400 font-medium flex items-center justify-between">
+          <span>사용 증거금 / 슬롯</span>
+          <i class="fa-solid fa-layer-group text-purple-400/70"></i>
+        </div>
+        <div class="flex items-baseline justify-between mt-1.5">
+          <span id="kpiMarginUsed" class="text-xl lg:text-2xl font-bold text-white mono">$--</span>
+          <span id="kpiSlotRatio" class="text-xs font-bold text-purple-300 mono">0 / 4</span>
+        </div>
+        <div class="w-full h-1.5 bg-hlBg rounded-full overflow-hidden mt-2">
+          <div id="kpiSlotBar" class="h-full bg-purple-400 rounded-full transition-all" style="width:0%"></div>
+        </div>
+      </div>
+
+      <div class="rounded-2xl border border-hlBorder bg-hlCard p-4">
+        <div class="text-[11px] text-slate-400 font-medium flex items-center justify-between">
+          <span>실시간 미실현 손익</span>
+          <i class="fa-solid fa-chart-line text-hlGreen/70"></i>
+        </div>
+        <div id="kpiUpnl" class="text-xl lg:text-2xl font-bold text-slate-200 mono mt-1.5">$0.00</div>
+        <div id="kpiOpenCount" class="text-[11px] text-slate-400 mono mt-1">열린 포지션 0건 · 트리거 0건</div>
+      </div>
+
+      <div class="rounded-2xl border border-hlBorder bg-hlCard p-4 col-span-2 lg:col-span-1">
+        <div class="text-[11px] text-slate-400 font-medium flex items-center justify-between">
+          <span>실제 실현 손익 (최근 체결)</span>
+          <i class="fa-solid fa-trophy text-amber-400/70"></i>
+        </div>
+        <div id="kpiRealized" class="text-xl lg:text-2xl font-bold text-slate-200 mono mt-1.5">$0.00</div>
+        <div id="kpiWinRate" class="text-[11px] text-slate-400 mono mt-1">청산 0건 · 승률 0.0% · 수수료 $0.00</div>
+      </div>
+    </section>
+
+    <!-- Live Open Positions Table -->
+    <section class="rounded-2xl border border-hlBorder bg-hlCard overflow-hidden">
+      <div class="px-4 py-3 border-b border-hlBorder flex items-center justify-between">
+        <div class="flex items-center gap-2">
+          <i class="fa-solid fa-fire text-hlMint text-sm"></i>
+          <h2 class="text-sm font-bold text-white">실제 거래소 열린 포지션 (Main + HIP-3 xyz)</h2>
+          <span id="openPosBadge" class="text-[11px] px-2 py-0.5 rounded-full bg-hlPanel text-slate-300 mono">0개</span>
+        </div>
+        <span class="text-[11px] text-slate-400">3초마다 실시간 갱신 · 격리마진 + 네이티브 SL/TP 보호</span>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="w-full text-left text-xs">
+          <thead class="bg-hlPanel/60 text-slate-400 text-[11px] border-b border-hlBorder">
+            <tr>
+              <th class="py-2.5 px-3">종목</th>
+              <th class="py-2.5 px-3">방향 / 배율</th>
+              <th class="py-2.5 px-3">수량 / 명목가치</th>
+              <th class="py-2.5 px-3">진입가 → 현재가</th>
+              <th class="py-2.5 px-3">격리증거금</th>
+              <th class="py-2.5 px-3">청산가</th>
+              <th class="py-2.5 px-3">미실현 손익 (ROE)</th>
+              <th class="py-2.5 px-3">봇 방어선 (TP1 / 트레일 / SL)</th>
+              <th class="py-2.5 px-3 text-right">청산</th>
+            </tr>
+          </thead>
+          <tbody id="openPositionsBody" class="divide-y divide-hlBorder/60">
+            <tr><td colspan="9" class="py-6 text-center text-slate-500">열린 실전 포지션이 없습니다.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 11-Asset Live HTF / ADX Radar -->
+    <section class="rounded-2xl border border-hlBorder bg-hlCard overflow-hidden">
+      <div class="px-4 py-3 border-b border-hlBorder flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <i class="fa-solid fa-satellite-dish text-sky-400 text-sm"></i>
+          <h2 class="text-sm font-bold text-white">11대 정예 실시간 장세(HTF · ADX) 레이더</h2>
+        </div>
+        <span id="lastScanLabel" class="text-[11px] text-slate-400 mono">마지막 스캔: --</span>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="w-full text-left text-xs">
+          <thead class="bg-hlPanel/60 text-slate-400 text-[11px] border-b border-hlBorder">
+            <tr>
+              <th class="py-2 px-3">#</th>
+              <th class="py-2 px-3">종목 (Hyperliquid)</th>
+              <th class="py-2 px-3">섹터</th>
+              <th class="py-2 px-3">현재가</th>
+              <th class="py-2 px-3">HTF 점수 / 장세</th>
+              <th class="py-2 px-3">1H ADX</th>
+              <th class="py-2 px-3">현재 허용 엔진</th>
+              <th class="py-2 px-3">최대레버</th>
+              <th class="py-2 px-3">최근 판정</th>
+            </tr>
+          </thead>
+          <tbody id="radarBody" class="divide-y divide-hlBorder/60">
+            <tr><td colspan="9" class="py-6 text-center text-slate-500">초기 스캔 데이터를 불러오는 중...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Bottom Tabs: Real Fills / Logs / Schedule -->
+    <section class="rounded-2xl border border-hlBorder bg-hlCard overflow-hidden">
+      <div class="px-4 pt-3 border-b border-hlBorder flex items-center gap-2">
+        <button onclick="switchTab('fills')" id="tabBtn_fills" class="tab-btn px-3 py-2 text-xs font-bold border-b-2 border-hlMint text-white">실제 거래소 청산 내역 (userFills)</button>
+        <button onclick="switchTab('logs')" id="tabBtn_logs" class="tab-btn px-3 py-2 text-xs font-semibold border-b-2 border-transparent text-slate-400 hover:text-white">실행 · 시스템 로그</button>
+        <button onclick="switchTab('schedule')" id="tabBtn_schedule" class="tab-btn px-3 py-2 text-xs font-semibold border-b-2 border-transparent text-slate-400 hover:text-white">24시간 황금 시간표</button>
+      </div>
+
+      <!-- Tab 1: Real Exchange Closed Fills -->
+      <div id="tabPanel_fills" class="overflow-x-auto">
+        <table class="w-full text-left text-xs">
+          <thead class="bg-hlPanel/60 text-slate-400 text-[11px] border-b border-hlBorder">
+            <tr>
+              <th class="py-2 px-3">체결 시각 (KST)</th>
+              <th class="py-2 px-3">종목</th>
+              <th class="py-2 px-3">구분</th>
+              <th class="py-2 px-3">체결가</th>
+              <th class="py-2 px-3">수량 / 명목</th>
+              <th class="py-2 px-3">실현손익</th>
+              <th class="py-2 px-3">수수료</th>
+              <th class="py-2 px-3">순손익</th>
+            </tr>
+          </thead>
+          <tbody id="fillsBody" class="divide-y divide-hlBorder/60">
+            <tr><td colspan="8" class="py-6 text-center text-slate-500">최근 청산 체결 내역이 없습니다.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Tab 2: Logs -->
+      <div id="tabPanel_logs" class="hidden p-3 space-y-1.5 max-h-[380px] overflow-y-auto mono text-[11px]"></div>
+
+      <!-- Tab 3: 24h Golden Schedule -->
+      <div id="tabPanel_schedule" class="hidden p-4 text-xs">
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div class="rounded-xl bg-hlBg border border-hlBorder p-3.5 space-y-1.5">
+            <div class="font-bold text-hlMint mb-1">24시간 정예 황금 시간표 (KST)</div>
+            <div>• <b>평일 06:00 ~ 09:00</b> (심야·미장마감): <span class="text-hlMint">스탑헌팅 ON</span> (10종) · 추세눌림 OFF</div>
+            <div>• <b>평일 09:00 ~ 14:00</b> (아시아 오전): <span class="text-sky-400">추세눌림 A+ ON</span> (<b>11종 전체, xyz:EWY 포함</b>)</div>
+            <div>• <b>평일 14:00 ~ 21:30</b> (오후·유럽장): <span class="text-slate-400">휴식 (가짜돌파 차단)</span></div>
+            <div>• <b>평일 21:30 ~ 00:30</b> (미장 킬존): <span class="text-amber-300 font-bold">스탑헌팅 + 추세눌림 듀얼 ON</span> (10종)</div>
+            <div>• <b>주말 토 09:00 ~ 월 09:00</b>: <span class="text-purple-300">크립토 5종(HYPE·SOL·ETH·BTC·ZEC) 추세눌림만 ON</span></div>
+          </div>
+          <div class="rounded-xl bg-hlBg border border-hlBorder p-3.5 space-y-1.5">
+            <div class="font-bold text-amber-300 mb-1">리스크 · 레버리지 안전 규칙</div>
+            <div>• <b>4분할 슬롯</b> · 동방향 최대 2슬롯 · <b>크립토 동방향 최대 1슬롯 고정</b></div>
+            <div>• <b>저배율 종목(≤10x)</b> (`HYPE · xyz:NVDA · xyz:SOXL · ZEC`): 스탑헌팅·눌림 모두 <b>10x 풀배율</b></div>
+            <div>• <b>고배율 종목</b>: 스탑헌팅 <b>최대 18x 캡</b> · 추세눌림 리스크고정 자동 <b>5~20x</b></div>
+            <div>• <b>트레일링 익절</b>: SH `TP1 +1.15R / 0.45R 트레일 / 3.5R 상한` · 눌림 `TP1 +1.35R / 0.55R 트레일 / 4.5R 상한`</div>
+            <div>• <b>이중 방어</b>: 진입 즉시 거래소 네이티브 SL·TP 트리거 자동 등록 + 4시간 2연패 서킷브레이커</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Toast -->
+  <div id="toast" class="fixed bottom-5 right-5 z-50 hidden px-4 py-2.5 rounded-xl border text-xs font-semibold shadow-2xl"></div>
+
+  <script>
+    let currentData = null;
+
+    function showToast(msg, ok = true) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.className = `fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-xl border text-xs font-semibold shadow-2xl ${
+        ok ? 'bg-emerald-950/95 border-emerald-500/50 text-emerald-200' : 'bg-rose-950/95 border-rose-500/50 text-rose-200'
+      }`;
+      el.classList.remove('hidden');
+      setTimeout(() => el.classList.add('hidden'), 4000);
+    }
+
+    function fmtUsd(v, sign = false) {
+      const n = Number(v || 0);
+      const s = sign && n > 0 ? '+' : '';
+      return `${s}$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    }
+
+    function fmtPx(v) {
+      const n = Number(v || 0);
+      if (!n) return '-';
+      if (n >= 1000) return `$${n.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 2 })}`;
+      if (n >= 10) return `$${n.toFixed(3)}`;
+      return `$${n.toFixed(4)}`;
+    }
+
+    function fmtKst(isoOrMs) {
+      if (!isoOrMs) return '--';
+      const d = new Date(isoOrMs);
+      return d.toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+    }
+
+    function shortAddr(addr) {
+      if (!addr || addr.length < 12) return '지갑 미설정';
+      return `${addr.slice(0, 6)}...${addr.slice(-4)}`;
+    }
+
+    function switchTab(name) {
+      for (const t of ['fills', 'logs', 'schedule']) {
+        document.getElementById(`tabPanel_${t}`).classList.toggle('hidden', t !== name);
+        const btn = document.getElementById(`tabBtn_${t}`);
+        btn.className = t === name
+          ? 'tab-btn px-3 py-2 text-xs font-bold border-b-2 border-hlMint text-white'
+          : 'tab-btn px-3 py-2 text-xs font-semibold border-b-2 border-transparent text-slate-400 hover:text-white';
+      }
+    }
+
+    function renderDashboard(data) {
+      currentData = data;
+      const st = data.status || {};
+      const cfg = data.config || {};
+      const acc = data.account;
+      const sess = data.sessionInfo || {};
+
+      // Header
+      document.getElementById('networkBadge').textContent = (st.network || 'mainnet').toUpperCase();
+      document.getElementById('walletAddrLabel').textContent = st.accountAddress ? `마스터 ${shortAddr(st.accountAddress)} · API ${shortAddr(st.agentAddress)}` : '지갑 미연결';
+      document.getElementById('kstClockLabel').textContent = sess.kstTimeStr || '--';
+
+      const absBadge = document.getElementById('abstractionBadge');
+      const uniBanner = document.getElementById('unifiedWarnBanner');
+      if (acc) {
+        if (acc.isUnified) {
+          absBadge.textContent = `통합계좌 (${acc.abstractionMode})`;
+          absBadge.className = 'text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+          uniBanner.classList.add('hidden');
+        } else {
+          absBadge.textContent = `일반계좌 (${acc.abstractionMode || 'default'})`;
+          absBadge.className = 'text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30';
+          uniBanner.classList.remove('hidden');
+        }
+      } else {
+        absBadge.textContent = st.configured ? '조회 오류' : 'API 키 대기';
+        absBadge.className = 'text-[10px] font-semibold px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30';
+        uniBanner.classList.add('hidden');
+      }
+
+      // Setup warning
+      const setupBanner = document.getElementById('setupBanner');
+      if (!st.configured || data.accountError) {
+        setupBanner.classList.remove('hidden');
+        document.getElementById('setupBannerText').textContent = data.accountError
+          ? `Hyperliquid 계좌 조회 오류: ${data.accountError}`
+          : 'Render 환경변수에 HL_ACCOUNT_ADDRESS 와 HL_API_PRIVATE_KEY (출금 불가 API 월렛)를 입력하면 실제 계좌가 즉시 연동됩니다.';
+      } else {
+        setupBanner.classList.add('hidden');
+      }
+
+      // Auto-trade button
+      const autoOn = Boolean(cfg.autoTradeEnabled);
+      const btnAuto = document.getElementById('btnToggleAuto');
+      const dot = document.getElementById('autoDot');
+      const lbl = document.getElementById('autoLabel');
+      btnAuto.className = autoOn
+        ? 'px-3.5 py-2 rounded-xl text-xs font-bold border transition flex items-center gap-2 bg-emerald-500/20 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/30'
+        : 'px-3.5 py-2 rounded-xl text-xs font-bold border transition flex items-center gap-2 bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700';
+      dot.className = autoOn ? 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse' : 'w-2 h-2 rounded-full bg-slate-500';
+      lbl.textContent = autoOn ? '자동매매 ON (실전)' : '자동매매 OFF';
+
+      // Session & Defense
+      const pill = document.getElementById('sessionPill');
+      pill.textContent = sess.sessionTag || 'IDLE';
+      const activeSess = sess.allowStopHunt || sess.allowTrendPbAny;
+      pill.className = activeSess
+        ? 'px-2.5 py-1 rounded-lg font-bold bg-hlMint/15 text-hlMint border border-hlMint/30'
+        : 'px-2.5 py-1 rounded-lg font-bold bg-slate-800 text-slate-400 border border-slate-700';
+      document.getElementById('sessionDesc').textContent = sess.sessionLabel || '';
+
+      document.querySelectorAll('.def-btn').forEach(b => {
+        const active = b.dataset.mode === (cfg.defenseMode || 'balanced');
+        b.className = active
+          ? 'def-btn px-2.5 py-1 rounded-lg font-bold bg-hlMint text-slate-950 transition'
+          : 'def-btn px-2.5 py-1 rounded-lg font-medium text-slate-400 hover:text-white transition';
+      });
+      document.getElementById('slotRuleBadge').textContent = `${cfg.maxSlots || 4}분할 · 동방향${cfg.maxSameDirSlots || 2} · 크립토${cfg.maxCryptoSameDirSlots || 1} · SH≤${cfg.shMaxLeverage || 18}x`;
+
+      // KPI Cards
+      const maxSlots = cfg.maxSlots || 4;
+      if (acc) {
+        document.getElementById('kpiEquity').textContent = fmtUsd(acc.totalEquityUsd);
+        document.getElementById('kpiEquitySub').textContent = acc.isUnified
+          ? `통합USDC ${fmtUsd(acc.spotUsdcTotal)} · 격리마진 ${fmtUsd(acc.marginUsedUsd)}`
+          : `Main ${fmtUsd(acc.mainEquityUsd)} · xyz ${fmtUsd(acc.xyzEquityUsd)} · Spot ${fmtUsd(acc.spotUsdcTotal)}`;
+        document.getElementById('kpiWithdrawable').textContent = fmtUsd(acc.withdrawableUsd);
+        document.getElementById('kpiSlotEst').textContent = `1슬롯(1/${maxSlots}) ≈ ${fmtUsd((acc.totalEquityUsd * 0.96) / maxSlots)}`;
+        document.getElementById('kpiMarginUsed').textContent = fmtUsd(acc.marginUsedUsd);
+        const posCount = (acc.positions || []).length;
+        document.getElementById('kpiSlotRatio').textContent = `${posCount} / ${maxSlots}`;
+        document.getElementById('kpiSlotBar').style.width = `${Math.min(100, (posCount / maxSlots) * 100)}%`;
+
+        const upnlEl = document.getElementById('kpiUpnl');
+        upnlEl.textContent = fmtUsd(acc.unrealizedPnlUsd, true);
+        upnlEl.className = `text-xl lg:text-2xl font-bold mono mt-1.5 ${acc.unrealizedPnlUsd > 0 ? 'text-emerald-400' : acc.unrealizedPnlUsd < 0 ? 'text-rose-400' : 'text-slate-200'}`;
+        document.getElementById('kpiOpenCount').textContent = `열린 포지션 ${posCount}건 · 대기 트리거 ${(data.openOrders || []).length}건`;
+      } else {
+        document.getElementById('kpiEquity').textContent = '$--';
+        document.getElementById('kpiWithdrawable').textContent = '$--';
+        document.getElementById('kpiMarginUsed').textContent = '$--';
+      }
+
+      const fs = data.fillsSummary || {};
+      const realEl = document.getElementById('kpiRealized');
+      realEl.textContent = fmtUsd(fs.netRealizedPnlUsd || 0, true);
+      realEl.className = `text-xl lg:text-2xl font-bold mono mt-1.5 ${(fs.netRealizedPnlUsd || 0) > 0 ? 'text-emerald-400' : (fs.netRealizedPnlUsd || 0) < 0 ? 'text-rose-400' : 'text-slate-200'}`;
+      document.getElementById('kpiWinRate').textContent = `청산 ${fs.closedCount || 0}건 (${fs.wins || 0}승 ${fs.losses || 0}패 · ${fs.winRatePct || 0}%) · 수수료 ${fmtUsd(fs.totalFeesUsd || 0)}`;
+
+      // Open Positions
+      const positions = acc?.positions || [];
+      document.getElementById('openPosBadge').textContent = `${positions.length}개`;
+      const posBody = document.getElementById('openPositionsBody');
+      if (!positions.length) {
+        posBody.innerHTML = '<tr><td colspan="9" class="py-6 text-center text-slate-500">열린 실전 포지션이 없습니다.</td></tr>';
+      } else {
+        posBody.innerHTML = positions.map(p => {
+          const isLong = p.direction === 'LONG';
+          const pnlCls = p.unrealizedPnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400';
+          const guardTxt = p.botTracked
+            ? `<div class="mono text-[11px] space-y-0.5">
+                 <div>${p.tp1Reached ? '<span class="text-hlMint font-bold">TP1돌파·트레일</span> ' + fmtPx(p.trailingStopPriceUsd) : 'TP1 ' + fmtPx(p.tp1PriceUsd)}</div>
+                 <div class="text-slate-400">SL ${fmtPx(p.stopPriceUsd)} · Cap ${fmtPx(p.tpCapPriceUsd)}</div>
+               </div>`
+            : '<span class="text-slate-500 text-[11px]">거래소 직접/수동 포지션</span>';
+          return `<tr class="hover:bg-hlPanel/40">
+            <td class="py-2.5 px-3 font-bold text-white mono">${p.hlCoin} <span class="text-[10px] font-normal text-slate-400">${p.dex}</span></td>
+            <td class="py-2.5 px-3">
+              <span class="px-2 py-0.5 rounded font-bold text-[11px] ${isLong ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'}">${p.direction} ${p.leverage}x</span>
+              <span class="text-[10px] text-slate-400 ml-1">${p.leverageType}</span>
+            </td>
+            <td class="py-2.5 px-3 mono">${p.qty} <span class="text-slate-400">(${fmtUsd(p.positionValueUsd)})</span></td>
+            <td class="py-2.5 px-3 mono">${fmtPx(p.entryPriceUsd)} → <span class="text-white font-semibold">${fmtPx(p.markPriceUsd)}</span></td>
+            <td class="py-2.5 px-3 mono font-semibold text-white">${fmtUsd(p.marginUsedUsd)}</td>
+            <td class="py-2.5 px-3 mono text-amber-300/90">${p.liquidationPriceUsd > 0 ? fmtPx(p.liquidationPriceUsd) : '-'}</td>
+            <td class="py-2.5 px-3 mono font-bold ${pnlCls}">${fmtUsd(p.unrealizedPnlUsd, true)} (${p.roePct >= 0 ? '+' : ''}${p.roePct}%)</td>
+            <td class="py-2.5 px-3">${guardTxt}</td>
+            <td class="py-2.5 px-3 text-right">
+              <button onclick="closeSinglePos('${p.hlCoin}')" class="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 border border-rose-500/40 text-rose-200 text-[11px] font-bold">청산</button>
+            </td>
+          </tr>`;
+        }).join('');
+      }
+
+      // 11-Asset Radar
+      document.getElementById('lastScanLabel').textContent = `마지막 스캔: ${fmtKst(data.lastScanAt)}`;
+      const radar = data.radar || [];
+      const radarBody = document.getElementById('radarBody');
+      if (!radar.length) {
+        radarBody.innerHTML = '<tr><td colspan="9" class="py-6 text-center text-slate-500">상단 [즉시 스캔]을 누르면 11대 정예 장세가 표시됩니다.</td></tr>';
+      } else {
+        radarBody.innerHTML = radar.map(r => {
+          const livePx = data.mids?.[r.hlCoin] || r.markPrice;
+          const sc = Number(r.htfScore || 0);
+          const scCls = sc >= 2 ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+            : sc <= -2 ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+            : sc === 1 ? 'bg-emerald-500/10 text-emerald-200 border-emerald-500/20'
+            : sc === -1 ? 'bg-rose-500/10 text-rose-200 border-rose-500/20'
+            : 'bg-slate-800 text-slate-300 border-slate-700';
+          const engTags = [
+            r.shAllowed ? '<span class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-bold">SH</span>' : '',
+            r.pbAllowed ? '<span class="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 text-[10px] font-bold">PB</span>' : ''
+          ].filter(Boolean).join(' ') || '<span class="text-slate-500 text-[10px]">휴식</span>';
+          const decBadge = r.decision === 'PASS'
+            ? `<span class="px-2 py-0.5 rounded bg-hlMint/20 text-hlMint font-bold text-[10px]">타점통과 (${r.strategyType})</span>`
+            : `<span class="text-slate-400 text-[11px] truncate max-w-[320px] inline-block align-middle" title="${(r.reason || '').replace(/"/g, '&quot;')}">${r.reason || '대기'}</span>`;
+          return `<tr class="hover:bg-hlPanel/40">
+            <td class="py-2 px-3 mono text-slate-400">${r.priorityRank}</td>
+            <td class="py-2 px-3 font-bold text-white mono">${r.hlCoin} <span class="text-[10px] font-normal text-slate-400">${r.name}</span></td>
+            <td class="py-2 px-3 text-slate-300">${r.sector}</td>
+            <td class="py-2 px-3 mono text-white">${fmtPx(livePx)}</td>
+            <td class="py-2 px-3"><span class="px-2 py-0.5 rounded border text-[11px] font-bold mono ${scCls}">${sc > 0 ? '+' : ''}${sc}</span> <span class="text-slate-300 ml-1">${r.regimeName}</span></td>
+            <td class="py-2 px-3 mono ${r.adx1h >= 22 ? 'text-hlMint font-bold' : 'text-slate-400'}">${r.adx1h ?? '-'}</td>
+            <td class="py-2 px-3">${engTags}</td>
+            <td class="py-2 px-3 mono text-slate-300">${r.maxLev}x${r.maxLev <= 10 ? ' <span class="text-[10px] text-amber-300">(풀)</span>' : ''}</td>
+            <td class="py-2 px-3">${decBadge}</td>
+          </tr>`;
+        }).join('');
+      }
+
+      // Real Closed Fills
+      const fills = data.closedTrades || [];
+      const fillsBody = document.getElementById('fillsBody');
+      if (!fills.length) {
+        fillsBody.innerHTML = '<tr><td colspan="8" class="py-6 text-center text-slate-500">거래소 청산 체결 내역이 아직 없습니다.</td></tr>';
+      } else {
+        fillsBody.innerHTML = fills.map(f => {
+          const cls = f.netPnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400';
+          return `<tr class="hover:bg-hlPanel/40">
+            <td class="py-2 px-3 mono text-slate-400">${fmtKst(f.time)}</td>
+            <td class="py-2 px-3 font-bold text-white mono">${f.coin}</td>
+            <td class="py-2 px-3 text-slate-300">${f.dir}</td>
+            <td class="py-2 px-3 mono">${fmtPx(f.px)}</td>
+            <td class="py-2 px-3 mono">${f.sz} <span class="text-slate-400">(${fmtUsd(f.notionalUsd)})</span></td>
+            <td class="py-2 px-3 mono">${fmtUsd(f.closedPnlUsd, true)}</td>
+            <td class="py-2 px-3 mono text-slate-400">-${fmtUsd(f.feeUsd)}</td>
+            <td class="py-2 px-3 mono font-bold ${cls}">${fmtUsd(f.netPnlUsd, true)}</td>
+          </tr>`;
+        }).join('');
+      }
+
+      // Logs
+      const logsEl = document.getElementById('tabPanel_logs');
+      const logs = data.logs || [];
+      logsEl.innerHTML = logs.length
+        ? logs.map(l => {
+            const c = l.type === 'ENTRY' ? 'text-emerald-300' : l.type === 'EXIT' ? 'text-amber-300' : l.type === 'INFO' ? 'text-sky-300' : 'text-slate-400';
+            return `<div class="px-2.5 py-1.5 rounded bg-hlBg/70 border border-hlBorder/50"><span class="text-slate-500 mr-2">${fmtKst(l.timestamp)}</span><span class="font-bold mr-2 ${c}">[${l.type}]</span><span class="text-slate-200">${l.text}</span></div>`;
+          }).join('')
+        : '<div class="text-slate-500 text-center py-6">로그가 아직 없습니다.</div>';
+    }
+
+    async function refreshDashboard() {
+      try {
+        const r = await fetch('/api/hl/dashboard');
+        const data = await r.json();
+        if (data.ok) renderDashboard(data);
+      } catch {}
+    }
+
+    async function toggleAutoTrade() {
+      const want = !(currentData?.config?.autoTradeEnabled);
+      if (want && !confirm('Hyperliquid 24/7 실전 자동매매를 ON 하시겠습니까? (실제 거래소 USDC로 주문이 체결됩니다)')) return;
+      const r = await fetch('/api/hl/toggle', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: want }) });
+      const d = await r.json();
+      showToast(d.autoTradeEnabled ? '자동매매 ON — 24시간 황금 스케줄 가동 시작!' : '자동매매 OFF — 모니터링 전용 모드');
+      refreshDashboard();
+    }
+
+    async function setDefenseMode(mode) {
+      await fetch('/api/hl/defense', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode }) });
+      showToast(`HTF 방어 모드 → ${mode} 변경 완료`);
+      refreshDashboard();
+    }
+
+    async function triggerHlScan() {
+      const btn = document.getElementById('btnManualScan');
+      btn.disabled = true;
+      btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1.5"></i>스캔 중...';
+      try {
+        const r = await fetch('/api/hl/scan', { method: 'POST' });
+        const d = await r.json();
+        if (d.ok) showToast(`스캔 완료 (통과 ${d.scan?.passedCount ?? 0}건 / 체결 ${d.executed?.length ?? 0}건)`);
+        else showToast(d.error || d.reason || '스캔 실패', false);
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = '<i class="fa-solid fa-radar mr-1.5 text-hlMint"></i>즉시 스캔';
+        refreshDashboard();
+      }
+    }
+
+    async function closeSinglePos(hlCoin) {
+      if (!confirm(`${hlCoin} 실포지션을 시장가(IOC)로 즉시 청산할까요?`)) return;
+      const r = await fetch('/api/hl/close', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hlCoin }) });
+      const d = await r.json();
+      showToast(d.ok ? `${hlCoin} 청산 완료 ($${d.exitPriceUsd})` : `청산 실패: ${d.error}`, Boolean(d.ok));
+      refreshDashboard();
+    }
+
+    async function panicCloseAll() {
+      if (!confirm('⚠️ 비상 전량 청산: 모든 열린 포지션 즉시 시장가 청산 + 미체결 주문 전량 취소 + 자동매매 OFF를 실행합니다. 진행할까요?')) return;
+      const r = await fetch('/api/hl/close-all', { method: 'POST' });
+      const d = await r.json();
+      showToast(d.ok ? `전량 청산 완료 (${d.closedCount}건) · 자동매매 OFF` : `일부 오류: ${d.error || JSON.stringify(d.results)}`, Boolean(d.ok));
+      refreshDashboard();
+    }
+
+    async function runMicroTest() {
+      if (!confirm('BTC $12 초소액 실전 매수 → 1.2초 후 즉시 청산 API 왕복 테스트를 실행할까요? (수수료 약 $0.01)')) return;
+      const btn = document.getElementById('btnTestOrder');
+      btn.disabled = true;
+      btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1.5"></i>테스트 중...';
+      try {
+        const r = await fetch('/api/hl/test-order', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ symbol: 'BTC', notionalUsd: 12 }) });
+        const d = await r.json();
+        showToast(d.ok ? `테스트 성공! 진입 $${d.entryPriceUsd} → 청산 $${d.exitPriceUsd}` : `테스트 실패: ${d.error}`, Boolean(d.ok));
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = '<i class="fa-solid fa-flask mr-1.5"></i>$12 테스트';
+        refreshDashboard();
+      }
+    }
+
+    refreshDashboard();
+    setInterval(refreshDashboard, 5000);
+  </script>
+</body>
+</html>
