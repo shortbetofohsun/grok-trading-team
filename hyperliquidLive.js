@@ -384,21 +384,45 @@ function isHlSymbolAllowedNow(symbolOrCoin, strategyType = 'STOPHUNT', refDate =
 async function hlInfoPost(payload, opts = {}) {
   const cfg = getHlEnvConfig();
   const base = opts.apiBase || cfg.apiBase;
-  const res = await fetch(`${base}/info`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(opts.timeoutMs || 12000)
-  });
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(`Hyperliquid /info ${payload?.type} HTTP ${res.status}: ${text.slice(0, 240)}`);
+  const maxRetries = opts.retries !== undefined ? Number(opts.retries) : 3;
+  let lastErr = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await fetch(`${base}/info`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(opts.timeoutMs || 12000)
+      });
+      const text = await res.text();
+      if (res.status === 429 || res.status >= 500) {
+        lastErr = new Error(`Hyperliquid /info ${payload?.type} HTTP ${res.status}: ${text.slice(0, 180)}`);
+        if (attempt < maxRetries) {
+          const waitMs = 500 * (2 ** attempt) + Math.floor(Math.random() * 250);
+          await new Promise(r => setTimeout(r, waitMs));
+          continue;
+        }
+        throw lastErr;
+      }
+      if (!res.ok) {
+        throw new Error(`Hyperliquid /info ${payload?.type} HTTP ${res.status}: ${text.slice(0, 240)}`);
+      }
+      try {
+        return JSON.parse(text);
+      } catch {
+        throw new Error(`Hyperliquid /info invalid JSON: ${text.slice(0, 200)}`);
+      }
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxRetries && /429|timeout|abort|fetch failed|50\d/i.test(String(err?.message || ''))) {
+        const waitMs = 500 * (2 ** attempt) + Math.floor(Math.random() * 250);
+        await new Promise(r => setTimeout(r, waitMs));
+        continue;
+      }
+      throw err;
+    }
   }
-  try {
-    return JSON.parse(text);
-  } catch {
-    throw new Error(`Hyperliquid /info invalid JSON: ${text.slice(0, 200)}`);
-  }
+  throw lastErr || new Error(`Hyperliquid /info ${payload?.type} failed`);
 }
 
 async function refreshHlMetaCache(force = false) {
@@ -655,23 +679,44 @@ async function hlExchangePost(action, opts = {}) {
 }
 
 // ============================================================================
-// 5. 실시간 시세 · 캔들 · 계좌/포지션 통합 조회 (Main + HIP-3 xyz)
+// 5. 실시간 시세 · 캔들 · 계좌/포지션 통합 조회 (캐시 + Single-Flight + 429 방어)
 // ============================================================================
-async function fetchHlMids() {
-  const [mainMids, xyzMids] = await Promise.all([
-    hlInfoPost({ type: 'allMids' }),
-    hlInfoPost({ type: 'allMids', dex: 'xyz' }).catch(() => ({}))
-  ]);
-  const map = new Map();
-  for (const [k, v] of Object.entries(mainMids || {})) {
-    const p = Number(v);
-    if (Number.isFinite(p) && p > 0) map.set(k, p);
+let midsCache = { fetchedAt: 0, map: new Map() };
+let inFlightMids = null;
+
+async function fetchHlMids(force = false) {
+  const now = Date.now();
+  if (!force && midsCache.map.size > 0 && now - midsCache.fetchedAt < 3000) {
+    return midsCache.map;
   }
-  for (const [k, v] of Object.entries(xyzMids || {})) {
-    const p = Number(v);
-    if (Number.isFinite(p) && p > 0) map.set(k, p);
-  }
-  return map;
+  if (inFlightMids) return inFlightMids;
+
+  inFlightMids = (async () => {
+    try {
+      const mainMids = await hlInfoPost({ type: 'allMids' });
+      const xyzMids = await hlInfoPost({ type: 'allMids', dex: 'xyz' }).catch(() => ({}));
+      const map = new Map();
+      for (const [k, v] of Object.entries(mainMids || {})) {
+        const p = Number(v);
+        if (Number.isFinite(p) && p > 0) map.set(k, p);
+      }
+      for (const [k, v] of Object.entries(xyzMids || {})) {
+        const p = Number(v);
+        if (Number.isFinite(p) && p > 0) map.set(k, p);
+      }
+      if (map.size > 0) {
+        midsCache = { fetchedAt: Date.now(), map };
+      }
+      return midsCache.map.size > 0 ? midsCache.map : map;
+    } catch (err) {
+      if (midsCache.map.size > 0) return midsCache.map;
+      throw err;
+    } finally {
+      inFlightMids = null;
+    }
+  })();
+
+  return inFlightMids;
 }
 
 async function fetchHlCandles(symbolOrCoin, interval = '15m', limit = 120) {
@@ -735,181 +780,238 @@ function normalizeClearinghousePositions(chState, dexName) {
   return out;
 }
 
-async function fetchHlAccountState(overrideAddress = null) {
+const abstractionCache = new Map(); // user -> { fetchedAt, mode }
+const accountStateCache = new Map(); // user -> { fetchedAt, data }
+const inFlightAccount = new Map();
+
+async function fetchHlAccountState(overrideAddress = null, opts = {}) {
   const cfg = getHlEnvConfig();
   const user = String(overrideAddress || cfg.accountAddress || '').trim();
   if (!user || !ethers.isAddress(user)) {
     throw new Error('유효한 HL_ACCOUNT_ADDRESS가 필요합니다.');
   }
 
-  const [abstractionRaw, spotCh, mainCh, xyzCh, mainOrders, xyzOrders] = await Promise.all([
-    hlInfoPost({ type: 'userAbstraction', user }).catch(() => 'default'),
-    hlInfoPost({ type: 'spotClearinghouseState', user }).catch(() => null),
-    hlInfoPost({ type: 'clearinghouseState', user }),
-    hlInfoPost({ type: 'clearinghouseState', user, dex: 'xyz' }).catch(() => null),
-    hlInfoPost({ type: 'openOrders', user }).catch(() => []),
-    hlInfoPost({ type: 'openOrders', user, dex: 'xyz' }).catch(() => [])
-  ]);
-
-  const abstractionMode = typeof abstractionRaw === 'string'
-    ? abstractionRaw
-    : String(abstractionRaw?.mode || abstractionRaw?.abstraction || 'default');
-  const isUnified = /unified|portfolio/i.test(abstractionMode);
-
-  const spotBalances = Array.isArray(spotCh?.balances) ? spotCh.balances : [];
-  const spotUsdcRow = spotBalances.find(b => String(b?.coin || '').toUpperCase() === 'USDC' || Number(b?.token) === 0);
-  const spotUsdcTotal = Number(spotUsdcRow?.total || 0);
-  const spotUsdcHold = Number(spotUsdcRow?.hold || 0);
-  const spotUsdcFree = Math.max(0, spotUsdcTotal - spotUsdcHold);
-
-  const mainEq = Number(mainCh?.marginSummary?.accountValue || 0);
-  const mainWithdrawable = Number(mainCh?.withdrawable || 0);
-  const mainMarginUsed = Number(mainCh?.marginSummary?.totalMarginUsed || 0);
-
-  const xyzEq = Number(xyzCh?.marginSummary?.accountValue || 0);
-  const xyzWithdrawable = Number(xyzCh?.withdrawable || 0);
-  const xyzMarginUsed = Number(xyzCh?.marginSummary?.totalMarginUsed || 0);
-
-  const mainPos = normalizeClearinghousePositions(mainCh, 'main');
-  const xyzPos = normalizeClearinghousePositions(xyzCh, 'xyz');
-  const positions = [...mainPos, ...xyzPos];
-
-  const openOrders = [
-    ...(Array.isArray(mainOrders) ? mainOrders.map(o => ({ ...o, dex: 'main' })) : []),
-    ...(Array.isArray(xyzOrders) ? xyzOrders.map(o => ({ ...o, dex: 'xyz' })) : [])
-  ];
-
-  const totalUnrealizedPnlUsd = positions.reduce((acc, p) => acc + Number(p.unrealizedPnlUsd || 0), 0);
-  const totalMarginUsedUsd = mainMarginUsed + xyzMarginUsed;
-
-  // Unified Account / Portfolio Margin에서는 Spot USDC가 통합 담보원이므로 이중 합산 방지!
-  let totalEquityUsd;
-  let withdrawableUsd;
-  if (isUnified) {
-    // 통합 계좌: Spot USDC(총 보유) + 격리마진에 별도 예치된 잔액(mainEq+xyzEq 중 미실현 제외분은 거래소별 반영)
-    // 단, 격리 포지션이 없을 때 mainEq/xyzEq는 0 또는 spot과 동일 풀을 공유하므로:
-    const isolatedCollateral = positions.reduce((acc, p) => acc + Number(p.marginUsedUsd || 0), 0);
-    // spotUsdcTotal은 보유 USDC 전체(격리 포지션으로 이동한 담보는 빠짐) + isolatedCollateral + uPnL
-    const unifiedEst = spotUsdcTotal + isolatedCollateral + totalUnrealizedPnlUsd;
-    totalEquityUsd = unifiedEst > 0 ? unifiedEst : (mainEq + xyzEq);
-    withdrawableUsd = spotUsdcFree > 0 ? spotUsdcFree : Math.max(mainWithdrawable, xyzWithdrawable);
-  } else {
-    totalEquityUsd = mainEq + xyzEq;
-    withdrawableUsd = mainWithdrawable + xyzWithdrawable;
+  const now = Date.now();
+  const cached = accountStateCache.get(user);
+  if (!opts.force && cached && now - cached.fetchedAt < 10000) {
+    return cached.data;
+  }
+  if (!opts.force && inFlightAccount.has(user)) {
+    return inFlightAccount.get(user);
   }
 
-  return {
-    ok: true,
-    user,
-    abstractionMode,
-    isUnified,
-    totalEquityUsd: Number(totalEquityUsd.toFixed(2)),
-    mainEquityUsd: Number(mainEq.toFixed(2)),
-    xyzEquityUsd: Number(xyzEq.toFixed(2)),
-    spotUsdcTotal: Number(spotUsdcTotal.toFixed(2)),
-    spotUsdcFree: Number(spotUsdcFree.toFixed(2)),
-    withdrawableUsd: Number(withdrawableUsd.toFixed(2)),
-    marginUsedUsd: Number(totalMarginUsedUsd.toFixed(2)),
-    unrealizedPnlUsd: Number(totalUnrealizedPnlUsd.toFixed(2)),
-    positions,
-    openOrders
-  };
+  const job = (async () => {
+    try {
+      // userAbstraction은 10분 캐시 (호출량 절감)
+      let absEntry = abstractionCache.get(user);
+      if (!absEntry || now - absEntry.fetchedAt > 10 * 60e3) {
+        const rawAbs = await hlInfoPost({ type: 'userAbstraction', user }).catch(() => absEntry?.mode || 'default');
+        const mode = typeof rawAbs === 'string' ? rawAbs : String(rawAbs?.mode || rawAbs?.abstraction || 'default');
+        absEntry = { fetchedAt: Date.now(), mode };
+        abstractionCache.set(user, absEntry);
+      }
+      const abstractionMode = absEntry.mode;
+      const isUnified = /unified|portfolio/i.test(abstractionMode);
+
+      // 429 버스트 방지를 위해 2개씩 순차 웨이브로 부드럽게 조회
+      const [spotCh, mainCh] = await Promise.all([
+        hlInfoPost({ type: 'spotClearinghouseState', user }).catch(() => null),
+        hlInfoPost({ type: 'clearinghouseState', user })
+      ]);
+      const [xyzCh, mainOrders] = await Promise.all([
+        hlInfoPost({ type: 'clearinghouseState', user, dex: 'xyz' }).catch(() => null),
+        hlInfoPost({ type: 'openOrders', user }).catch(() => [])
+      ]);
+      const xyzOrders = await hlInfoPost({ type: 'openOrders', user, dex: 'xyz' }).catch(() => []);
+
+      const spotBalances = Array.isArray(spotCh?.balances) ? spotCh.balances : [];
+      const spotUsdcRow = spotBalances.find(b => String(b?.coin || '').toUpperCase() === 'USDC' || Number(b?.token) === 0);
+      const spotUsdcTotal = Number(spotUsdcRow?.total || 0);
+      const spotUsdcHold = Number(spotUsdcRow?.hold || 0);
+      const spotUsdcFree = Math.max(0, spotUsdcTotal - spotUsdcHold);
+
+      const mainEq = Number(mainCh?.marginSummary?.accountValue || 0);
+      const mainWithdrawable = Number(mainCh?.withdrawable || 0);
+      const mainMarginUsed = Number(mainCh?.marginSummary?.totalMarginUsed || 0);
+
+      const xyzEq = Number(xyzCh?.marginSummary?.accountValue || 0);
+      const xyzWithdrawable = Number(xyzCh?.withdrawable || 0);
+      const xyzMarginUsed = Number(xyzCh?.marginSummary?.totalMarginUsed || 0);
+
+      const mainPos = normalizeClearinghousePositions(mainCh, 'main');
+      const xyzPos = normalizeClearinghousePositions(xyzCh, 'xyz');
+      const positions = [...mainPos, ...xyzPos];
+
+      const openOrders = [
+        ...(Array.isArray(mainOrders) ? mainOrders.map(o => ({ ...o, dex: 'main' })) : []),
+        ...(Array.isArray(xyzOrders) ? xyzOrders.map(o => ({ ...o, dex: 'xyz' })) : [])
+      ];
+
+      const totalUnrealizedPnlUsd = positions.reduce((acc, p) => acc + Number(p.unrealizedPnlUsd || 0), 0);
+      const totalMarginUsedUsd = mainMarginUsed + xyzMarginUsed;
+
+      let totalEquityUsd;
+      let withdrawableUsd;
+      if (isUnified) {
+        const isolatedCollateral = positions.reduce((acc, p) => acc + Number(p.marginUsedUsd || 0), 0);
+        const unifiedEst = spotUsdcTotal + isolatedCollateral + totalUnrealizedPnlUsd;
+        totalEquityUsd = unifiedEst > 0 ? unifiedEst : (mainEq + xyzEq);
+        withdrawableUsd = spotUsdcFree > 0 ? spotUsdcFree : Math.max(mainWithdrawable, xyzWithdrawable);
+      } else {
+        totalEquityUsd = mainEq + xyzEq;
+        withdrawableUsd = mainWithdrawable + xyzWithdrawable;
+      }
+
+      const result = {
+        ok: true,
+        user,
+        abstractionMode,
+        isUnified,
+        totalEquityUsd: Number(totalEquityUsd.toFixed(2)),
+        mainEquityUsd: Number(mainEq.toFixed(2)),
+        xyzEquityUsd: Number(xyzEq.toFixed(2)),
+        spotUsdcTotal: Number(spotUsdcTotal.toFixed(2)),
+        spotUsdcFree: Number(spotUsdcFree.toFixed(2)),
+        withdrawableUsd: Number(withdrawableUsd.toFixed(2)),
+        marginUsedUsd: Number(totalMarginUsedUsd.toFixed(2)),
+        unrealizedPnlUsd: Number(totalUnrealizedPnlUsd.toFixed(2)),
+        positions,
+        openOrders
+      };
+      accountStateCache.set(user, { fetchedAt: Date.now(), data: result });
+      return result;
+    } catch (err) {
+      // 일시적 429 등 발생 시 직전 정상 캐시가 있으면 대시보드 끊김 없이 반환
+      if (!opts.force && cached?.data) {
+        return cached.data;
+      }
+      throw err;
+    } finally {
+      inFlightAccount.delete(user);
+    }
+  })();
+
+  inFlightAccount.set(user, job);
+  return job;
 }
 
+const fillsCache = new Map(); // user -> { fetchedAt, data }
+const inFlightFills = new Map();
+
 /**
- * 실제 거래소 체결 내역(userFills) 조회 및 실현 손익·승률 집계
+ * 실제 거래소 체결 내역(userFills) 조회 및 실현 손익·승률 집계 (30초 캐시)
  */
-async function fetchHlUserFills(overrideAddress = null, limit = 120) {
+async function fetchHlUserFills(overrideAddress = null, limit = 120, opts = {}) {
   const cfg = getHlEnvConfig();
   const user = String(overrideAddress || cfg.accountAddress || '').trim();
   if (!user || !ethers.isAddress(user)) {
     throw new Error('유효한 HL_ACCOUNT_ADDRESS가 필요합니다.');
   }
-  const raw = await hlInfoPost({ type: 'userFills', user }).catch(() => []);
-  const list = Array.isArray(raw) ? raw : [];
-  const sliced = list.slice(0, limit).map(f => {
-    const coin = String(f.coin || '');
-    const entry = resolveOptionBEntry(coin);
-    const closedPnl = Number(f.closedPnl || 0);
-    const fee = Number(f.fee || 0);
-    const px = Number(f.px || 0);
-    const sz = Number(f.sz || 0);
-    return {
-      tid: f.tid,
-      oid: f.oid,
-      time: Number(f.time || 0),
-      timestamp: f.time ? new Date(Number(f.time)).toISOString() : null,
-      coin,
-      symbol: entry?.symbol || coin,
-      side: f.side === 'B' ? 'BUY' : 'SELL',
-      dir: String(f.dir || ''),
-      px,
-      sz,
-      notionalUsd: Number((px * sz).toFixed(2)),
-      closedPnlUsd: Number(closedPnl.toFixed(4)),
-      feeUsd: Number(fee.toFixed(4)),
-      netPnlUsd: Number((closedPnl - fee).toFixed(4)),
-      isClose: Math.abs(closedPnl) > 1e-8 || /close/i.test(String(f.dir || ''))
-    };
-  });
-
-  // 동일 주문(oid) 분할 체결을 하나의 청산 건으로 합산해 정확한 승률/손익 집계
-  const closeByOid = new Map();
-  let totalFeesUsd = 0;
-  for (const f of sliced) {
-    totalFeesUsd += f.feeUsd;
-    if (!f.isClose) continue;
-    const key = String(f.oid || f.tid);
-    const cur = closeByOid.get(key) || {
-      oid: key,
-      time: f.time,
-      timestamp: f.timestamp,
-      coin: f.coin,
-      symbol: f.symbol,
-      dir: f.dir,
-      px: f.px,
-      sz: 0,
-      notionalUsd: 0,
-      closedPnlUsd: 0,
-      feeUsd: 0
-    };
-    cur.sz += f.sz;
-    cur.notionalUsd += f.notionalUsd;
-    cur.closedPnlUsd += f.closedPnlUsd;
-    cur.feeUsd += f.feeUsd;
-    cur.time = Math.max(cur.time, f.time);
-    closeByOid.set(key, cur);
+  const now = Date.now();
+  const cached = fillsCache.get(user);
+  if (!opts.force && cached && now - cached.fetchedAt < 30000) {
+    return cached.data;
   }
+  if (!opts.force && inFlightFills.has(user)) {
+    return inFlightFills.get(user);
+  }
+  const job = (async () => {
+    try {
+      const raw = await hlInfoPost({ type: 'userFills', user }).catch(() => null);
+      if (!Array.isArray(raw)) {
+        if (cached?.data) return cached.data;
+      }
+      const list = Array.isArray(raw) ? raw : [];
+      const sliced = list.slice(0, limit).map(f => {
+        const coin = String(f.coin || '');
+        const entry = resolveOptionBEntry(coin);
+        const closedPnl = Number(f.closedPnl || 0);
+        const fee = Number(f.fee || 0);
+        const px = Number(f.px || 0);
+        const sz = Number(f.sz || 0);
+        return {
+          tid: f.tid,
+          oid: f.oid,
+          time: Number(f.time || 0),
+          timestamp: f.time ? new Date(Number(f.time)).toISOString() : null,
+          coin,
+          symbol: entry?.symbol || coin,
+          side: f.side === 'B' ? 'BUY' : 'SELL',
+          dir: String(f.dir || ''),
+          px,
+          sz,
+          notionalUsd: Number((px * sz).toFixed(2)),
+          closedPnlUsd: Number(closedPnl.toFixed(4)),
+          feeUsd: Number(fee.toFixed(4)),
+          netPnlUsd: Number((closedPnl - fee).toFixed(4)),
+          isClose: Math.abs(closedPnl) > 1e-8 || /close/i.test(String(f.dir || ''))
+        };
+      });
 
-  const closedTrades = Array.from(closeByOid.values())
-    .map(t => ({
-      ...t,
-      sz: Number(t.sz.toFixed(6)),
-      notionalUsd: Number(t.notionalUsd.toFixed(2)),
-      closedPnlUsd: Number(t.closedPnlUsd.toFixed(2)),
-      feeUsd: Number(t.feeUsd.toFixed(3)),
-      netPnlUsd: Number((t.closedPnlUsd - t.feeUsd).toFixed(2))
-    }))
-    .sort((a, b) => b.time - a.time);
+      const closeByOid = new Map();
+      let totalFeesUsd = 0;
+      for (const f of sliced) {
+        totalFeesUsd += f.feeUsd;
+        if (!f.isClose) continue;
+        const key = String(f.oid || f.tid);
+        const cur = closeByOid.get(key) || {
+          oid: key,
+          time: f.time,
+          timestamp: f.timestamp,
+          coin: f.coin,
+          symbol: f.symbol,
+          dir: f.dir,
+          px: f.px,
+          sz: 0,
+          notionalUsd: 0,
+          closedPnlUsd: 0,
+          feeUsd: 0
+        };
+        cur.sz += f.sz;
+        cur.notionalUsd += f.notionalUsd;
+        cur.closedPnlUsd += f.closedPnlUsd;
+        cur.feeUsd += f.feeUsd;
+        cur.time = Math.max(cur.time, f.time);
+        closeByOid.set(key, cur);
+      }
 
-  const wins = closedTrades.filter(t => t.netPnlUsd > 0).length;
-  const losses = closedTrades.filter(t => t.netPnlUsd < 0).length;
-  const netRealizedPnlUsd = closedTrades.reduce((acc, t) => acc + t.netPnlUsd, 0);
+      const closedTrades = Array.from(closeByOid.values())
+        .map(t => ({
+          ...t,
+          sz: Number(t.sz.toFixed(6)),
+          notionalUsd: Number(t.notionalUsd.toFixed(2)),
+          closedPnlUsd: Number(t.closedPnlUsd.toFixed(2)),
+          feeUsd: Number(t.feeUsd.toFixed(3)),
+          netPnlUsd: Number((t.closedPnlUsd - t.feeUsd).toFixed(2))
+        }))
+        .sort((a, b) => b.time - a.time);
 
-  return {
-    ok: true,
-    fills: sliced,
-    closedTrades,
-    summary: {
-      totalFills: sliced.length,
-      closedCount: closedTrades.length,
-      wins,
-      losses,
-      winRatePct: closedTrades.length ? Number(((wins / closedTrades.length) * 100).toFixed(1)) : 0,
-      netRealizedPnlUsd: Number(netRealizedPnlUsd.toFixed(2)),
-      totalFeesUsd: Number(totalFeesUsd.toFixed(2))
+      const wins = closedTrades.filter(t => t.netPnlUsd > 0).length;
+      const losses = closedTrades.filter(t => t.netPnlUsd < 0).length;
+      const netRealizedPnlUsd = closedTrades.reduce((acc, t) => acc + t.netPnlUsd, 0);
+
+      const out = {
+        ok: true,
+        fills: sliced,
+        closedTrades,
+        summary: {
+          totalFills: sliced.length,
+          closedCount: closedTrades.length,
+          wins,
+          losses,
+          winRatePct: closedTrades.length ? Number(((wins / closedTrades.length) * 100).toFixed(1)) : 0,
+          netRealizedPnlUsd: Number(netRealizedPnlUsd.toFixed(2)),
+          totalFeesUsd: Number(totalFeesUsd.toFixed(2))
+        }
+      };
+      fillsCache.set(user, { fetchedAt: Date.now(), data: out });
+      return out;
+    } finally {
+      inFlightFills.delete(user);
     }
-  };
+  })();
+  inFlightFills.set(user, job);
+  return job;
 }
 
 // ============================================================================
@@ -1117,8 +1219,8 @@ async function executeHlClose(pos, opts = {}) {
   // 1) 기존 트리거/지정가 정리
   await cancelHlOpenOrdersForAsset(meta.hlCoin, opts).catch(() => null);
 
-  // 2) 실제 열린 포지션 확인
-  const acc = await fetchHlAccountState(opts.accountAddress);
+  // 2) 실제 열린 포지션 확인 (강제 최신 조회)
+  const acc = await fetchHlAccountState(opts.accountAddress, { force: true });
   const livePos = acc.positions.find(p => p.hlCoin === meta.hlCoin);
   if (!livePos || livePos.qty <= 0) {
     return {
@@ -1225,7 +1327,7 @@ async function executeHlRoundtripTest(symbol = 'BTC', notionalUsd = 12) {
   await new Promise(r => setTimeout(r, 1200));
 
   const closed = await executeHlClose({ symbol: meta.symbol, hlCoin: meta.hlCoin, currentPriceUsd: opened.entryPriceUsd });
-  const accAfter = await fetchHlAccountState();
+  const accAfter = await fetchHlAccountState(null, { force: true });
 
   return {
     ok: true,

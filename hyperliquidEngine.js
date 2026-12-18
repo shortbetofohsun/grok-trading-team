@@ -167,7 +167,7 @@ function computeAdx14(bars, period = 14) {
 }
 
 const htfCandleCache = new Map(); // hlCoin -> { fetchedAt, h1Bars, d1Bars }
-const HTF_CACHE_TTL_MS = 4 * 60 * 1000;
+const HTF_CACHE_TTL_MS = 10 * 60 * 1000;
 
 async function fetchHlHtfRegime(hlCoin, liveMarkPrice = 0) {
   const now = Date.now();
@@ -266,10 +266,10 @@ async function scanHyperliquidUniverse(opts = {}) {
   const candidates = [];
   const radar = [];
 
-  // Rate limit 방지를 위해 3종목씩 부드럽게 병렬 조회
-  for (let i = 0; i < HL_UNIVERSE.length; i += 3) {
-    if (i > 0) await new Promise(r => setTimeout(r, 180));
-    const batch = HL_UNIVERSE.slice(i, i + 3);
+  // Rate limit(429) 방지를 위해 2종목씩 350ms 간격으로 부드럽게 조회
+  for (let i = 0; i < HL_UNIVERSE.length; i += 2) {
+    if (i > 0) await new Promise(r => setTimeout(r, 350));
+    const batch = HL_UNIVERSE.slice(i, i + 2);
     const batchResults = await Promise.all(batch.map(async (item) => {
       const markPrice = Number(mids.get(item.hlCoin) || 0);
       const shCheck = hl.isHlSymbolAllowedNow(item.symbol, 'STOPHUNT', refDate);
@@ -624,9 +624,9 @@ let lastHlReconcileAt = 0;
 async function pollHyperliquidMonitor(notifyFn = null) {
   if (hlMonitorBusy || !hl.isHyperliquidConfigured()) return;
   const trackedKeys = Object.keys(hlRuntime.trackedPositions || {});
+  if (!trackedKeys.length) return; // 열린 봇 포지션이 없으면 불필요한 3초 폴링 생략 (429 완전 방지)
   const now = Date.now();
-  const shouldReconcile = now - lastHlReconcileAt >= 15000;
-  if (!trackedKeys.length && !shouldReconcile) return;
+  const shouldReconcile = now - lastHlReconcileAt >= 30000;
 
   hlMonitorBusy = true;
   try {
