@@ -380,37 +380,63 @@ function isHlSymbolAllowedNow(symbolOrCoin, strategyType = 'STOPHUNT', refDate =
 }
 
 // ============================================================================
-// 2. Hyperliquid Info API (글로벌 직렬 페이서 + 429 쿨다운) & 동적 메타/HIP-3 Asset ID 조회
+// 2. Hyperliquid Info API (우선순위 페이서: 실시간/주문 최우선 + 캔들 백그라운드 + 429 방어)
 // ============================================================================
-let hlInfoQueue = Promise.resolve();
+const hlFastWaiters = [];
+const hlHeavyWaiters = [];
+let hlQueueDraining = false;
 let lastHlInfoFinishAt = 0;
-let globalHlRateLimitUntil = 0;
+let fastRateLimitUntil = 0;
+let heavyRateLimitUntil = 0;
 
-function runInHlInfoQueue(minGapMs, fn) {
-  const task = hlInfoQueue.then(async () => {
-    const now = Date.now();
-    const waitRate = Math.max(0, globalHlRateLimitUntil - now);
-    const waitGap = Math.max(0, (lastHlInfoFinishAt + minGapMs) - (now + waitRate));
-    const totalWait = waitRate + waitGap;
-    if (totalWait > 0) {
-      await new Promise(r => setTimeout(r, totalWait));
-    }
+function drainHlInfoQueue() {
+  if (hlQueueDraining) return;
+  hlQueueDraining = true;
+  (async () => {
     try {
-      return await fn();
+      while (hlFastWaiters.length > 0 || hlHeavyWaiters.length > 0) {
+        const isFast = hlFastWaiters.length > 0;
+        const job = isFast ? hlFastWaiters.shift() : hlHeavyWaiters.shift();
+        const now = Date.now();
+        const rlUntil = isFast ? fastRateLimitUntil : Math.max(fastRateLimitUntil, heavyRateLimitUntil);
+        const waitRate = Math.max(0, rlUntil - now);
+        const waitGap = Math.max(0, (lastHlInfoFinishAt + job.minGapMs) - (now + waitRate));
+        const totalWait = waitRate + waitGap;
+        if (totalWait > 0) {
+          await new Promise(r => setTimeout(r, totalWait));
+        }
+        try {
+          const val = await job.fn();
+          job.resolve(val);
+        } catch (err) {
+          job.reject(err);
+        } finally {
+          lastHlInfoFinishAt = Date.now();
+        }
+      }
     } finally {
-      lastHlInfoFinishAt = Date.now();
+      hlQueueDraining = false;
+      if (hlFastWaiters.length > 0 || hlHeavyWaiters.length > 0) {
+        drainHlInfoQueue();
+      }
     }
+  })();
+}
+
+function runInHlInfoQueue(minGapMs, fn, isHeavy = false) {
+  return new Promise((resolve, reject) => {
+    const queue = isHeavy ? hlHeavyWaiters : hlFastWaiters;
+    queue.push({ minGapMs, fn, resolve, reject });
+    drainHlInfoQueue();
   });
-  hlInfoQueue = task.catch(() => {});
-  return task;
 }
 
 async function hlInfoPost(payload, opts = {}) {
   const cfg = getHlEnvConfig();
   const base = opts.apiBase || cfg.apiBase;
-  const maxRetries = opts.retries !== undefined ? Number(opts.retries) : 4;
   const isHeavy = payload?.type === 'candleSnapshot';
-  const minGapMs = opts.minGapMs !== undefined ? Number(opts.minGapMs) : (isHeavy ? 420 : 160);
+  const maxRetries = opts.retries !== undefined ? Number(opts.retries) : (isHeavy ? 3 : 2);
+  const minGapMs = opts.minGapMs !== undefined ? Number(opts.minGapMs) : (isHeavy ? 650 : 150);
   let lastErr = null;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -424,16 +450,19 @@ async function hlInfoPost(payload, opts = {}) {
         });
         const text = await res.text();
         return { status: res.status, ok: res.ok, text };
-      });
+      }, isHeavy);
 
       if (outcome.status === 429 || outcome.status >= 500) {
         lastErr = new Error(`Hyperliquid /info ${payload?.type} HTTP ${outcome.status}: ${outcome.text.slice(0, 180)}`);
         if (outcome.status === 429) {
-          const coolMs = Math.min(9000, 1600 * (2 ** attempt) + Math.floor(Math.random() * 400));
-          globalHlRateLimitUntil = Math.max(globalHlRateLimitUntil, Date.now() + coolMs);
+          const heavyCool = Math.min(8000, 1800 * (2 ** attempt) + Math.floor(Math.random() * 400));
+          heavyRateLimitUntil = Math.max(heavyRateLimitUntil, Date.now() + heavyCool);
+          if (!isHeavy) {
+            fastRateLimitUntil = Math.max(fastRateLimitUntil, Date.now() + Math.min(2500, 900 * (attempt + 1)));
+          }
         }
         if (attempt < maxRetries) {
-          const waitMs = Math.min(9000, 1400 * (2 ** attempt) + Math.floor(Math.random() * 350));
+          const waitMs = Math.min(7500, (isHeavy ? 1600 : 800) * (2 ** attempt) + Math.floor(Math.random() * 350));
           await new Promise(r => setTimeout(r, waitMs));
           continue;
         }
@@ -450,9 +479,9 @@ async function hlInfoPost(payload, opts = {}) {
     } catch (err) {
       lastErr = err;
       if (attempt < maxRetries && /429|timeout|abort|fetch failed|50\d/i.test(String(err?.message || ''))) {
-        const waitMs = Math.min(9000, 1400 * (2 ** attempt) + Math.floor(Math.random() * 350));
+        const waitMs = Math.min(7500, (isHeavy ? 1600 : 800) * (2 ** attempt) + Math.floor(Math.random() * 350));
         if (/429/.test(String(err?.message || ''))) {
-          globalHlRateLimitUntil = Math.max(globalHlRateLimitUntil, Date.now() + waitMs);
+          heavyRateLimitUntil = Math.max(heavyRateLimitUntil, Date.now() + waitMs);
         }
         await new Promise(r => setTimeout(r, waitMs));
         continue;
@@ -722,7 +751,7 @@ let inFlightMids = null;
 
 async function fetchHlMids(force = false) {
   const now = Date.now();
-  if (!force && midsCache.map.size > 0 && now - midsCache.fetchedAt < 5000) {
+  if (!force && midsCache.map.size > 0 && now - midsCache.fetchedAt < 8000) {
     return midsCache.map;
   }
   if (inFlightMids) return inFlightMids;
@@ -774,10 +803,10 @@ async function fetchHlCandles(symbolOrCoin, interval = '15m', limit = 120, opts 
     '1d': 86400e3
   };
   const freshTtlMap = {
-    '15m': 45e3,
-    '1h': 25 * 60e3,
-    '4h': 45 * 60e3,
-    '1d': 90 * 60e3
+    '15m': 50e3,
+    '1h': 35 * 60e3,
+    '4h': 60 * 60e3,
+    '1d': 180 * 60e3
   };
   const staleMaxMap = {
     '15m': 5 * 60e3,
@@ -874,6 +903,25 @@ const abstractionCache = new Map(); // user -> { fetchedAt, mode }
 const accountStateCache = new Map(); // user -> { fetchedAt, data }
 const inFlightAccount = new Map();
 
+function invalidateHlAccountCache(overrideAddress = null) {
+  const cfg = getHlEnvConfig();
+  const user = String(overrideAddress || cfg.accountAddress || '').trim();
+  if (user) {
+    accountStateCache.delete(user);
+    fillsCache.delete(user);
+  }
+}
+
+function getCachedHlSnapshot(overrideAddress = null) {
+  const cfg = getHlEnvConfig();
+  const user = String(overrideAddress || cfg.accountAddress || '').trim();
+  return {
+    mids: midsCache.map.size > 0 ? midsCache.map : null,
+    account: user ? (accountStateCache.get(user)?.data || null) : null,
+    fills: user ? (fillsCache.get(user)?.data || null) : null
+  };
+}
+
 async function fetchHlAccountState(overrideAddress = null, opts = {}) {
   const cfg = getHlEnvConfig();
   const user = String(overrideAddress || cfg.accountAddress || '').trim();
@@ -883,7 +931,7 @@ async function fetchHlAccountState(overrideAddress = null, opts = {}) {
 
   const now = Date.now();
   const cached = accountStateCache.get(user);
-  if (!opts.force && cached && now - cached.fetchedAt < 15000) {
+  if (!opts.force && cached && now - cached.fetchedAt < 20000) {
     return cached.data;
   }
   if (!opts.force && inFlightAccount.has(user)) {
@@ -1297,6 +1345,8 @@ async function executeHlEntry(cand, marginUsd, opts = {}) {
     }
   }
 
+  invalidateHlAccountCache(opts.accountAddress);
+
   return {
     ok: true,
     venue: 'hyperliquid',
@@ -1381,6 +1431,7 @@ async function executeHlClose(pos, opts = {}) {
   if (!firstStatus || firstStatus.error) {
     throw new Error(`Hyperliquid 청산 주문 실패(${meta.hlCoin}): ${firstStatus?.error || JSON.stringify(resp)}`);
   }
+  invalidateHlAccountCache(opts.accountAddress);
   const filled = firstStatus.filled || {};
   return {
     ok: true,
@@ -1480,6 +1531,8 @@ module.exports = {
   hlExchangePost,
   fetchHlMids,
   fetchHlCandles,
+  invalidateHlAccountCache,
+  getCachedHlSnapshot,
   fetchHlAccountState,
   fetchHlUserFills,
   clampEffectiveLeverage,

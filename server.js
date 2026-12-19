@@ -1947,16 +1947,23 @@ if (IS_HL_VENUE) {
   }, 1200);
 
   let hlScanTick = 0;
+  let lastHlSessionTag = null;
   setInterval(async () => {
     try {
       hlScanTick += 1;
       const s = hlLive.getHlGoldenSessionInfo();
+      const sessionChanged = lastHlSessionTag !== null && lastHlSessionTag !== s.sessionTag;
+      lastHlSessionTag = s.sessionTag;
+
       if (s.allowStopHunt) {
+        // 미장 킬존(21:30~00:30 KST) / 심야 미장마감 SH(06:00~09:00 KST): 1분마다 즉시 스캔 & 자동 진입
         await hlEngine.runHyperliquidScanAndTrade(`${s.sessionTag} 1분 자동스캔`, sendTelegramNotification, { skipInactiveSessions: true });
-      } else if (s.allowTrendPbAny && (hlScanTick % 3 === 0)) {
-        await hlEngine.runHyperliquidScanAndTrade(`${s.sessionTag} 3분 자동스캔`, sendTelegramNotification, { skipInactiveSessions: true });
-      } else if (hlScanTick % 15 === 0) {
-        await hlEngine.scanHyperliquidUniverse({ forceAll: true });
+      } else if (s.allowTrendPbAny && (sessionChanged || hlScanTick === 1 || hlScanTick % 2 === 0)) {
+        // 아시아 오전 PB(09:00~14:00 KST) / 주말 크립토 PB(토·일): 세션 개시 즉시 + 2분마다 스캔 & 자동 진입
+        await hlEngine.runHyperliquidScanAndTrade(`${s.sessionTag} 2분 자동스캔`, sendTelegramNotification, { skipInactiveSessions: true });
+      } else if (sessionChanged || hlScanTick % 15 === 0) {
+        // 비허용/유럽 휴식 구간: candleSnapshot 429 낭비 없이 실시간 시세(allMids)와 레이더 상태만 초경량 갱신
+        await hlEngine.scanHyperliquidUniverse({ skipInactiveSessions: true });
       }
     } catch {}
   }, 60 * 1000);
@@ -2036,9 +2043,21 @@ const server = http.createServer(async (req, res) => {
   const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost:3000'}`);
   const pathname = parsedUrl.pathname;
 
-  // Render 헬스체크 엔드포인트
+  // Render 헬스체크 엔드포인트 (초경량 0-API 응답 · 24/7 keepalive용)
   if (pathname === '/healthz' && req.method === 'GET') {
-    return sendJson(res, 200, { ok: true, status: 'healthy', version: '4.2.0' });
+    const hlRt = IS_HL_VENUE ? hlEngine.getHlRuntimeState() : null;
+    const hlSession = IS_HL_VENUE ? hlLive.getHlGoldenSessionInfo() : null;
+    return sendJson(res, 200, {
+      ok: true,
+      status: 'healthy',
+      version: '4.2.0',
+      venue: IS_HL_VENUE ? 'hyperliquid' : 'variational',
+      autoTradeEnabled: IS_HL_VENUE ? Boolean(hlRt?.autoTradeEnabled) : null,
+      sessionTag: hlSession?.sessionTag || null,
+      lastScanAt: hlRt?.lastScanAt || null,
+      uptimeSec: Math.round(process.uptime()),
+      ts: Date.now()
+    });
   }
 
   // 1) 전체 상태 조회
@@ -2615,11 +2634,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, status: getUnifiedLiveStatus() });
   }
 
-  // 10-B) 초경량 헬스체크 & Hyperliquid 24/7 실계좌 대시보드 API
-  if (pathname === '/healthz' && req.method === 'GET') {
-    return sendJson(res, 200, { ok: true, venue: IS_HL_VENUE ? 'hyperliquid' : 'variational', ts: Date.now() });
-  }
-
+  // 10-B) Hyperliquid 24/7 실계좌 대시보드 API (/healthz는 상단 초경량 핸들러 통합)
   if (pathname === '/api/hl/dashboard' && req.method === 'GET') {
     try {
       const payload = await hlEngine.getHlDashboardPayload();
@@ -2751,30 +2766,34 @@ function startServer(port = 3000) {
 
     if (IS_HL_VENUE) {
       setTimeout(() => {
-        hlEngine.scanHyperliquidUniverse({ forceAll: true }).catch(() => {});
-      }, 4500);
+        const s = hlLive.getHlGoldenSessionInfo();
+        if (s.allowStopHunt || s.allowTrendPbAny) {
+          hlEngine.runHyperliquidScanAndTrade(`${s.sessionTag} 부팅 즉시 스캔`, sendTelegramNotification, { skipInactiveSessions: true }).catch(() => {});
+        } else {
+          hlEngine.scanHyperliquidUniverse({ skipInactiveSessions: true }).catch(() => {});
+        }
+      }, 2500);
     } else if (!state.desks.memecoin.lastVetResults?.length) {
       setTimeout(() => {
         executeStopHuntScan('초기 스캔').catch(() => {});
       }, 1000);
     }
 
-    // Render 무료 750시간 절약형 스마트 자체 핑:
-    //  - 매매 시간대(황금 스케줄) 또는 열린 포지션이 있을 때만 10분마다 /healthz 핑(트레일링 무중단 보장)
-    //  - 휴식 시간 + 포지션 0건일 때는 자체 핑 중단 -> 15분 후 자동 절전(월 ~500h / 750h 안전 유지!)
-    setInterval(() => {
-      try {
-        if (!process.env.RENDER_EXTERNAL_URL) return;
-        if (IS_HL_VENUE) {
-          const s = hlLive.getHlGoldenSessionInfo();
-          const hasOpen = Object.keys(hlEngine.getHlRuntimeState()?.trackedPositions || {}).length > 0;
-          if (!s.allowStopHunt && !s.allowTrendPbAny && !hasOpen) {
-            return; // 휴식 시간 + 무포지션 -> 절전 허용하여 무료 750시간 절약
-          }
+    // Render 24/7 무중단 자체 헬스체크 핑 (무료 750h/월 > 31일 744h — 휴식시간 절전 중단 금지!)
+    //  - 7분마다 /healthz 자체 호출(15분 절전 제한 전 2회 안전 마진) + 실패 시 5초 뒤 1회 재시도
+    const renderBaseUrl = (process.env.RENDER_EXTERNAL_URL || (process.env.RENDER ? 'https://grok-trading-team.onrender.com' : '')).replace(/\/$/, '');
+    if (renderBaseUrl) {
+      const pingSelf = async () => {
+        try {
+          await fetchJson(`${renderBaseUrl}/healthz`, {}, 8000);
+        } catch {
+          setTimeout(() => {
+            fetchJson(`${renderBaseUrl}/healthz`, {}, 8000).catch(() => {});
+          }, 5000);
         }
-        fetchJson(`${process.env.RENDER_EXTERNAL_URL.replace(/\/$/, '')}/healthz`, {}, 5000).catch(() => {});
-      } catch {}
-    }, 10 * 60 * 1000);
+      };
+      setInterval(pingSelf, 7 * 60 * 1000);
+    }
   });
 }
 

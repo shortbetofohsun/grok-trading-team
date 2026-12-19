@@ -167,12 +167,13 @@ function computeAdx14(bars, period = 14) {
 }
 
 const htfCandleCache = new Map(); // hlCoin -> { fetchedAt, h1Bars, d1Bars }
-const HTF_CACHE_TTL_MS = 25 * 60 * 1000;
+const HTF_CACHE_TTL_MS = 30 * 60 * 1000;
 
-async function fetchHlHtfRegime(hlCoin, liveMarkPrice = 0) {
+async function fetchHlHtfRegime(hlCoin, liveMarkPrice = 0, priorityRank = 1) {
   const now = Date.now();
+  const coinTtlMs = HTF_CACHE_TTL_MS + Math.max(0, Number(priorityRank || 1) - 1) * 45 * 1000;
   let cached = htfCandleCache.get(hlCoin);
-  if (!cached || now - cached.fetchedAt > HTF_CACHE_TTL_MS) {
+  if (!cached || now - cached.fetchedAt > coinTtlMs) {
     try {
       // 429 버스트 방지를 위해 1h -> 1d 순차 조회 (글로벌 페이서 + 장기 캐시)
       const h1Raw = await hl.fetchHlCandles(hlCoin, '1h', 60);
@@ -317,7 +318,7 @@ async function _scanHyperliquidUniverseImpl(opts = {}) {
 
     try {
       const m15Raw = await hl.fetchHlCandles(item.hlCoin, '15m', 60);
-      const htfInfo = await fetchHlHtfRegime(item.hlCoin, markPrice);
+      const htfInfo = await fetchHlHtfRegime(item.hlCoin, markPrice, item.priorityRank);
       if (!m15Raw || m15Raw.length < 30) {
         radar.push({
           symbol: item.symbol, hlCoin: item.hlCoin, name: item.name, sector: item.sector,
@@ -468,7 +469,11 @@ async function _scanHyperliquidUniverseImpl(opts = {}) {
       const stillAllowed = vr.decision === 'PASS' ? hl.isHlSymbolAllowedNow(row.symbol, strat, refDate).allowed : false;
       row.decision = stillAllowed ? 'PASS' : 'WAIT';
       row.strategyType = stillAllowed ? strat : null;
-      if (!stillAllowed && row.pbAllowed && !row.shAllowed && vr.candidate?.trendPullback?.reason) {
+      if (!stillAllowed && !row.shAllowed && !row.pbAllowed) {
+        const shR = hl.isHlSymbolAllowedNow(row.symbol, 'STOPHUNT', refDate);
+        const pbR = hl.isHlSymbolAllowedNow(row.symbol, 'TREND_PB', refDate);
+        row.reason = `[세션 대기] ${pbR.reason || shR.reason || sessionInfo.sessionLabel}`;
+      } else if (!stillAllowed && row.pbAllowed && !row.shAllowed && vr.candidate?.trendPullback?.reason) {
         row.reason = `[추세눌림 감시] ${vr.candidate.trendPullback.reason}`;
       } else {
         row.reason = vr.reason;
@@ -526,6 +531,7 @@ async function runHyperliquidScanAndTrade(triggerSource = '자동 스캔', notif
     const maxCryptoSameDir = Math.max(1, Number(hlRuntime.maxCryptoSameDirSlots || 1));
 
     const executed = [];
+    let usedMarginThisTick = 0;
     for (const item of scan.passed) {
       const c = item.candidate;
       const hlCoin = c.hlCoin;
@@ -573,21 +579,22 @@ async function runHyperliquidScanAndTrade(triggerSource = '자동 스캔', notif
         continue;
       }
 
-      // 실제 거래소 잔고 기반 4분할 증거금 산출 (방어 비중 계수 반영)
+      // 실제 거래소 잔고 기반 4분할 증거금 산출 (방어 비중 계수 + 동일 틱 기사용 증거금 차감)
       const sizeMult = Math.max(0.2, Math.min(1.0, Number(c.htfRegime?.sizeMultiplier ?? 1.0)));
       const baseSlotMargin = (Number(acc.totalEquityUsd || 0) * 0.96) / maxSlots;
-      const freeBudget = Math.max(0, Number(acc.withdrawableUsd || 0) * 0.95);
+      const freeBudget = Math.max(0, Number(acc.withdrawableUsd || 0) * 0.95 - usedMarginThisTick);
       const slotMargin = Number(Math.min(baseSlotMargin * sizeMult, freeBudget).toFixed(2));
       const estNotional = slotMargin * Number(c.leverage || 10);
 
       if (slotMargin < 3 || estNotional < hl.HL_MIN_NOTIONAL_USD) {
-        addHlLog('ENTRY', `[증거금 부족 스킵] ${hlCoin} ${c.direction} — 가용 \$${freeBudget.toFixed(2)} / 목표 슬롯 \$${slotMargin.toFixed(2)} (명목 \$${estNotional.toFixed(2)} < \$${hl.HL_MIN_NOTIONAL_USD})`);
+        addHlLog('ENTRY', `[증거금 부족 스킵] ${hlCoin} ${c.direction} — 가용 $${freeBudget.toFixed(2)} / 목표 슬롯 $${slotMargin.toFixed(2)} (명목 $${estNotional.toFixed(2)} < $${hl.HL_MIN_NOTIONAL_USD})`);
         continue;
       }
 
       enteringHlCoins.add(hlCoin);
       try {
         const fill = await hl.executeHlEntry(c, slotMargin);
+        usedMarginThisTick += Number(fill.marginUsd || slotMargin);
         const isPb = c.strategyType === 'TREND_PB';
         const execP = Number(fill.entryPriceUsd);
         const slP = Number(c.stopPriceUsd);
@@ -846,29 +853,43 @@ function setHlDefenseConfig({ mode, trendEngineEnabled, maxSlots }) {
   return hlRuntime;
 }
 
+function withFallbackTimeout(promise, ms, fallbackVal) {
+  return Promise.race([
+    promise,
+    new Promise(resolve => setTimeout(() => resolve(fallbackVal), ms))
+  ]);
+}
+
 async function getHlDashboardPayload() {
   const pubStatus = hl.getPublicHlStatus();
   const sessionInfo = hl.getHlGoldenSessionInfo();
-  let account = null;
-  let fills = null;
+  const cachedSnap = typeof hl.getCachedHlSnapshot === 'function' ? hl.getCachedHlSnapshot() : { mids: null, account: null, fills: null };
+  let account = cachedSnap.account;
+  let fills = cachedSnap.fills;
   let midsObj = {};
   let accountError = null;
 
   try {
-    const mids = await hl.fetchHlMids();
-    for (const item of HL_UNIVERSE) {
-      if (mids.has(item.hlCoin)) midsObj[item.hlCoin] = mids.get(item.hlCoin);
+    const mids = await withFallbackTimeout(hl.fetchHlMids(), 5000, cachedSnap.mids);
+    if (mids) {
+      for (const item of HL_UNIVERSE) {
+        if (mids.has(item.hlCoin)) midsObj[item.hlCoin] = mids.get(item.hlCoin);
+      }
     }
   } catch {}
 
   if (hl.isHyperliquidConfigured()) {
     try {
-      const [accRes, fillsRes] = await Promise.all([
-        hl.fetchHlAccountState(),
-        hl.fetchHlUserFills(null, 100)
-      ]);
-      account = accRes;
-      fills = fillsRes;
+      const [accRes, fillsRes] = await withFallbackTimeout(
+        Promise.all([
+          hl.fetchHlAccountState(),
+          hl.fetchHlUserFills(null, 100)
+        ]),
+        7000,
+        [cachedSnap.account, cachedSnap.fills]
+      );
+      if (accRes) account = accRes;
+      if (fillsRes) fills = fillsRes;
     } catch (err) {
       accountError = err.message;
     }
