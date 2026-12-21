@@ -441,7 +441,7 @@
           </div>
           <div class="flex items-center justify-between">
             <span class="text-gray-400">연동 봇</span>
-            <span class="mono text-gray-300">@Alert_123455_bot / @dytradingdemo_bot</span>
+            <span id="botUsernameDisplay" class="mono text-gray-300">@Alert_123455_bot</span>
           </div>
         </div>
 
@@ -1426,6 +1426,10 @@
         if (data.chat_id) {
           document.getElementById('chatUserDisplay').textContent = data.chat_user || '설정됨';
           document.getElementById('chatIdDisplay').textContent = data.chat_id;
+        }
+        if (data.bot_username) {
+          const botEl = document.getElementById('botUsernameDisplay');
+          if (botEl) botEl.textContent = data.bot_username.startsWith('@') ? data.bot_username : `@${data.bot_username}`;
         }
 
         document.getElementById('alertCountBadge').textContent = `${data.total_alert_count || 0}회`;

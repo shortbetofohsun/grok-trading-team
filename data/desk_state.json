@@ -1,7 +1,7 @@
 {
   "version": "3.0.0",
   "createdAt": "2026-10-25T14:09:05.346Z",
-  "wmPort": 10000,
+  "wmPort": 39871,
   "config": {
     "startingBalanceUsd": 1000,
     "minLiquidityUsd": 10000,
@@ -13,7 +13,7 @@
   },
   "integrations": {
     "geminiModel": "gemini-3.5-flash",
-    "telegramBotUsername": "@dytradingdemo_bot",
+    "telegramBotUsername": "@Alert_123455_bot",
     "telegramEnabled": true,
     "lastTelegramSentAt": "2026-12-17T15:34:23.001Z"
   },

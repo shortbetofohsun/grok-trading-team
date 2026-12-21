@@ -57,13 +57,13 @@ const STATE_FILE = path.join(DATA_DIR, 'desk_state.json');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const GH_LOCAL_AUTH_FILE = path.join(DATA_DIR, '.gh_local_auth.json');
 
-const DEFAULT_TG_B64 = 'ODgxMDAzMTEzNzpBQUdyZ3JPZXB5SlJ6TE42OXpqbm1lV0RKQmlfWFY0Tkxidw==';
+const UNIFIED_TELEGRAM_BOT_USERNAME = '@Alert_123455_bot';
 const DEFAULT_ALERT_TG_B64 = 'OTI3NzQxNjk2NTpBQUhiMjd1LVdvTVNRbU55VHJqWjhUTTh5S3RhZy1zNlh4TQ==';
 const DEFAULT_GM_B64 = 'QVEuQWI4Uk42THE1YUNscXNIVlkxbDMxUDIzREJ1eUNxSXFRZkFHeW5FMElCbUhPSjIzMkE=';
 
 const DEFAULT_GEMINI_KEY = process.env.GEMINI_API_KEY || Buffer.from(DEFAULT_GM_B64, 'base64').toString('utf-8');
-const DEFAULT_TELEGRAM_TOKEN = process.env.TELEGRAM_BOT_TOKEN || Buffer.from(DEFAULT_TG_B64, 'base64').toString('utf-8');
-const DEFAULT_ALERT_BOT_TOKEN = process.env.ALERT_BOT_TOKEN || Buffer.from(DEFAULT_ALERT_TG_B64, 'base64').toString('utf-8');
+// 단일 통합 텔레그램 봇 (@Alert_123455_bot) — 구 @dytradingdemo_bot 이중 폴백 완전 제거
+const UNIFIED_TELEGRAM_TOKEN = process.env.ALERT_BOT_TOKEN || Buffer.from(DEFAULT_ALERT_TG_B64, 'base64').toString('utf-8');
 const DEFAULT_TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID || '8417795671';
 
 const DEFAULT_PRICE_ALERT_TARGETS = {
@@ -142,16 +142,16 @@ function getDefaultState() {
     integrations: {
       geminiApiKey: DEFAULT_GEMINI_KEY,
       geminiModel: 'gemini-3.5-flash',
-      telegramToken: DEFAULT_TELEGRAM_TOKEN,
+      telegramToken: UNIFIED_TELEGRAM_TOKEN,
       telegramChatId: DEFAULT_TELEGRAM_CHAT_ID,
-      telegramBotUsername: '@dytradingdemo_bot',
+      telegramBotUsername: UNIFIED_TELEGRAM_BOT_USERNAME,
       telegramEnabled: true,
       lastTelegramSentAt: null
     },
     priceAlerts: {
       chat_id: DEFAULT_TELEGRAM_CHAT_ID,
       chat_user: '도윤 이 (@shortbetofohsun)',
-      bot_username: 'Alert_123455_bot',
+      bot_username: UNIFIED_TELEGRAM_BOT_USERNAME.replace(/^@/, ''),
       cooldown_minutes: 10,
       rearm_mode: 'cross_again',
       sound_enabled: true,
@@ -261,15 +261,16 @@ if (fs.existsSync(STATE_FILE)) {
           ...def.integrations,
           ...(loaded.integrations || {}),
           geminiApiKey: loaded.integrations?.geminiApiKey || DEFAULT_GEMINI_KEY,
-          telegramToken: loaded.integrations?.telegramToken || DEFAULT_TELEGRAM_TOKEN,
-          telegramChatId: loaded.integrations?.telegramChatId || DEFAULT_TELEGRAM_CHAT_ID
+          telegramToken: UNIFIED_TELEGRAM_TOKEN,
+          telegramBotUsername: UNIFIED_TELEGRAM_BOT_USERNAME,
+          telegramChatId: loadedAlerts.chat_id || loaded.integrations?.telegramChatId || DEFAULT_TELEGRAM_CHAT_ID
         },
         priceAlerts: {
           ...def.priceAlerts,
           ...loadedAlerts,
-          chat_id: loadedAlerts.chat_id || DEFAULT_TELEGRAM_CHAT_ID,
+          chat_id: loadedAlerts.chat_id || loaded.integrations?.telegramChatId || DEFAULT_TELEGRAM_CHAT_ID,
           chat_user: loadedAlerts.chat_user || '도윤 이 (@shortbetofohsun)',
-          bot_username: loadedAlerts.bot_username || 'Alert_123455_bot',
+          bot_username: UNIFIED_TELEGRAM_BOT_USERNAME.replace(/^@/, ''),
           targets: mergedTargets,
           logs: Array.isArray(loadedAlerts.logs) ? loadedAlerts.logs : []
         },
@@ -329,7 +330,7 @@ function saveState() {
       ...state,
       integrations: {
         geminiModel: state.integrations?.geminiModel || 'gemini-3.5-flash',
-        telegramBotUsername: state.integrations?.telegramBotUsername || '@dytradingdemo_bot',
+        telegramBotUsername: UNIFIED_TELEGRAM_BOT_USERNAME,
         telegramEnabled: Boolean(state.integrations?.telegramEnabled ?? true),
         lastTelegramSentAt: state.integrations?.lastTelegramSentAt || null
       }
@@ -345,7 +346,7 @@ function saveState() {
             ...state,
             integrations: {
               geminiModel: state.integrations?.geminiModel || 'gemini-3.5-flash',
-              telegramBotUsername: state.integrations?.telegramBotUsername || '@dytradingdemo_bot',
+              telegramBotUsername: UNIFIED_TELEGRAM_BOT_USERNAME,
               telegramEnabled: Boolean(state.integrations?.telegramEnabled ?? true),
               lastTelegramSentAt: state.integrations?.lastTelegramSentAt || null
             }
@@ -476,17 +477,19 @@ async function sendTelegramNotification(text, force = false) {
   const integ = state.integrations || {};
   if (!integ.telegramEnabled && !force) return { ok: false, reason: 'disabled' };
   const chatId = String(state.priceAlerts?.chat_id || integ.telegramChatId || DEFAULT_TELEGRAM_CHAT_ID).trim();
-  if (!chatId) return { ok: false, reason: 'missing_credentials' };
+  const token = String(UNIFIED_TELEGRAM_TOKEN || '').trim();
+  if (!chatId || !token) return { ok: false, reason: 'missing_credentials', error: 'Chat ID 또는 봇 토큰 미설정' };
 
-  const tokens = [DEFAULT_ALERT_BOT_TOKEN, integ.telegramToken || DEFAULT_TELEGRAM_TOKEN].filter(Boolean);
+  // 단일 통합 봇(@Alert_123455_bot)으로만 발송 (일시 오류 시 동일 봇으로 1회 재시도)
   let lastStatus = 500;
-  for (const tk of tokens) {
-    const res = await fetchJson(`https://api.telegram.org/bot${tk}/sendMessage`, {
+  let lastError = '발송 실패';
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const res = await fetchJson(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         chat_id: chatId,
-        text: text.slice(0, 4000),
+        text: String(text || '').slice(0, 4000),
         parse_mode: 'HTML',
         disable_web_page_preview: true
       })
@@ -495,10 +498,14 @@ async function sendTelegramNotification(text, force = false) {
     if (res.ok && res.data?.ok) {
       state.integrations.lastTelegramSentAt = new Date().toISOString();
       saveState();
-      return { ok: true, status: res.status };
+      return { ok: true, status: res.status, bot: UNIFIED_TELEGRAM_BOT_USERNAME, message: '텔레그램 전송 완료' };
+    }
+    lastError = res.data?.description || `HTTP ${res.status}`;
+    if (attempt < 2) {
+      await new Promise(r => setTimeout(r, 800));
     }
   }
-  return { ok: false, status: lastStatus };
+  return { ok: false, status: lastStatus, error: lastError, bot: UNIFIED_TELEGRAM_BOT_USERNAME };
 }
 
 function recordStopHuntTelegramLog(symbol, actionLabel, price, target, condition, tgOk) {
@@ -1602,30 +1609,7 @@ function getOrInitVarSymbolState(sym) {
 }
 
 async function sendPriceAlertTelegram(htmlText) {
-  const pa = state.priceAlerts || {};
-  const chatId = String(pa.chat_id || state.integrations?.telegramChatId || DEFAULT_TELEGRAM_CHAT_ID).trim();
-  if (!chatId) return { ok: false, error: 'Chat ID 미설정' };
-
-  // 1순위: @Alert_123455_bot (기존 알리미 봇), 2순위: @dytradingdemo_bot 백업
-  const tokens = [DEFAULT_ALERT_BOT_TOKEN, state.integrations?.telegramToken || DEFAULT_TELEGRAM_TOKEN].filter(Boolean);
-  let lastErr = '발송 실패';
-  for (const tk of tokens) {
-    const res = await fetchJson(`https://api.telegram.org/bot${tk}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: htmlText,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true
-      })
-    }, 8000);
-    if (res.ok && res.data?.ok) {
-      return { ok: true, message: '텔레그램 전송 완료' };
-    }
-    lastErr = res.data?.description || `HTTP ${res.status}`;
-  }
-  return { ok: false, error: lastErr };
+  return sendTelegramNotification(htmlText, true);
 }
 
 let varPollBusy = false;
@@ -2235,7 +2219,7 @@ const server = http.createServer(async (req, res) => {
       symbols: resSymbols,
       chat_id: pa.chat_id || DEFAULT_TELEGRAM_CHAT_ID,
       chat_user: pa.chat_user || '도윤 이 (@shortbetofohsun)',
-      bot_username: pa.bot_username || 'Alert_123455_bot',
+      bot_username: UNIFIED_TELEGRAM_BOT_USERNAME.replace(/^@/, ''),
       cooldown_minutes: pa.cooldown_minutes || 10,
       rearm_mode: pa.rearm_mode || 'cross_again',
       sound_enabled: Boolean(pa.sound_enabled ?? true),
@@ -2388,7 +2372,11 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/price-alerts/config' && req.method === 'POST') {
     const body = await parseBody(req);
     if (!state.priceAlerts) state.priceAlerts = getDefaultState().priceAlerts;
-    if (body.chat_id !== undefined) state.priceAlerts.chat_id = String(body.chat_id).trim();
+    if (body.chat_id !== undefined) {
+      const nextChatId = String(body.chat_id).trim();
+      state.priceAlerts.chat_id = nextChatId;
+      if (state.integrations) state.integrations.telegramChatId = nextChatId;
+    }
     if (body.chat_user !== undefined) state.priceAlerts.chat_user = String(body.chat_user).trim();
     if (body.cooldown_minutes !== undefined) state.priceAlerts.cooldown_minutes = Number(body.cooldown_minutes) || 10;
     if (body.rearm_mode !== undefined) state.priceAlerts.rearm_mode = String(body.rearm_mode);
