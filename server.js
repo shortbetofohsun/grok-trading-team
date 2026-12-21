@@ -62,7 +62,7 @@ const DEFAULT_ALERT_TG_B64 = 'OTI3NzQxNjk2NTpBQUhiMjd1LVdvTVNRbU55VHJqWjhUTTh5S3
 const DEFAULT_GM_B64 = 'QVEuQWI4Uk42THE1YUNscXNIVlkxbDMxUDIzREJ1eUNxSXFRZkFHeW5FMElCbUhPSjIzMkE=';
 
 const DEFAULT_GEMINI_KEY = process.env.GEMINI_API_KEY || Buffer.from(DEFAULT_GM_B64, 'base64').toString('utf-8');
-// 단일 통합 텔레그램 봇 (@Alert_123455_bot) — 구 @dytradingdemo_bot 이중 폴백 완전 제거
+// 단일 통합 텔레그램 봇 (@Alert_123455_bot) — 구 @dytradingdemo_bot 이중 폴백 완전 제거 (unified-bot)
 const UNIFIED_TELEGRAM_TOKEN = process.env.ALERT_BOT_TOKEN || Buffer.from(DEFAULT_ALERT_TG_B64, 'base64').toString('utf-8');
 const DEFAULT_TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID || '8417795671';
 
