@@ -972,6 +972,10 @@ async function fetchHlAccountState(overrideAddress = null, opts = {}) {
       const spotUsdcTotal = Number(spotUsdcRow?.total || 0);
       const spotUsdcHold = Number(spotUsdcRow?.hold || 0);
       const spotUsdcFree = Math.max(0, spotUsdcTotal - spotUsdcHold);
+      const availAfterMaintRow = Array.isArray(spotCh?.tokenToAvailableAfterMaintenance)
+        ? spotCh.tokenToAvailableAfterMaintenance.find(pair => Array.isArray(pair) && Number(pair[0]) === 0)
+        : null;
+      const spotUsdcAvail = availAfterMaintRow ? Math.max(0, Number(availAfterMaintRow[1] || 0)) : spotUsdcFree;
 
       const mainEq = Number(mainCh?.marginSummary?.accountValue || 0);
       const mainWithdrawable = Number(mainCh?.withdrawable || 0);
@@ -981,8 +985,13 @@ async function fetchHlAccountState(overrideAddress = null, opts = {}) {
       const xyzWithdrawable = Number(xyzCh?.withdrawable || 0);
       const xyzMarginUsed = Number(xyzCh?.marginSummary?.totalMarginUsed || 0);
 
-      // userAbstraction 일시 조회 실패 시에도 Spot USDC만 존재하고 Perp 잔고가 0이면 통합계좌로 안전 추론
-      const isUnified = /unified|portfolio/i.test(rawAbsMode) || (rawAbsMode === 'unknown' && spotUsdcTotal > 0 && mainEq === 0 && xyzEq === 0);
+      // userAbstraction 일시 조회 실패 시에도 Spot USDC 구조(hold == mainEq+xyzEq 또는 Perp=0)로 통합계좌 안전 추론
+      const isUnified = /unified|portfolio/i.test(rawAbsMode) || (
+        rawAbsMode === 'unknown' && spotUsdcTotal > 0 && (
+          (mainEq === 0 && xyzEq === 0) ||
+          (spotUsdcHold > 0 && Math.abs(spotUsdcHold - (mainEq + xyzEq)) < 0.05)
+        )
+      );
       const abstractionMode = isUnified && rawAbsMode === 'unknown' ? 'unifiedAccount' : (rawAbsMode === 'unknown' ? 'default' : rawAbsMode);
 
       // 통합계좌인데 spotCh가 일시 429로 null이면 이전 정상 캐시 유지 (0불 오표시 방지)
@@ -1005,10 +1014,10 @@ async function fetchHlAccountState(overrideAddress = null, opts = {}) {
       let totalEquityUsd;
       let withdrawableUsd;
       if (isUnified) {
-        const isolatedCollateral = positions.reduce((acc, p) => acc + Number(p.marginUsedUsd || 0), 0);
-        const unifiedEst = spotUsdcTotal + isolatedCollateral + totalUnrealizedPnlUsd;
-        totalEquityUsd = unifiedEst > 0 ? unifiedEst : (mainEq + xyzEq);
-        withdrawableUsd = spotUsdcFree > 0 ? spotUsdcFree : Math.max(mainWithdrawable, xyzWithdrawable);
+        // Hyperliquid 통합계좌(unifiedAccount)에서는 spotClearinghouseState의 USDC total 자체가
+        // 가용현금(available) + 격리마진(hold, 실시간 미실현손익 포함)의 정확한 실제 총자산임.
+        totalEquityUsd = spotCh ? spotUsdcTotal : (mainEq + xyzEq);
+        withdrawableUsd = spotCh ? spotUsdcAvail : Math.max(mainWithdrawable, xyzWithdrawable);
       } else {
         totalEquityUsd = mainEq + xyzEq;
         withdrawableUsd = mainWithdrawable + xyzWithdrawable;
