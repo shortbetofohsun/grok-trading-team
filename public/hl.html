@@ -410,7 +410,7 @@
       if (acc) {
         document.getElementById('kpiEquity').textContent = fmtUsd(acc.totalEquityUsd);
         document.getElementById('kpiEquitySub').textContent = acc.isUnified
-          ? `통합USDC ${fmtUsd(acc.spotUsdcTotal)} · 격리마진 ${fmtUsd(acc.marginUsedUsd)}`
+          ? `가용 ${fmtUsd(acc.withdrawableUsd)} + 격리마진 ${fmtUsd(acc.marginUsedUsd)} (평가손익 포함)`
           : `Main ${fmtUsd(acc.mainEquityUsd)} · xyz ${fmtUsd(acc.xyzEquityUsd)} · Spot ${fmtUsd(acc.spotUsdcTotal)}`;
         document.getElementById('kpiWithdrawable').textContent = fmtUsd(acc.withdrawableUsd);
         document.getElementById('kpiSlotEst').textContent = `1슬롯(1/${maxSlots}) ≈ ${fmtUsd((acc.totalEquityUsd * 0.96) / maxSlots)}`;
