@@ -505,6 +505,22 @@ async function _scanHyperliquidUniverseImpl(opts = {}) {
 // ============================================================================
 let hlScanBusy = false;
 const enteringHlCoins = new Set();
+const lastEntryAtByCoin = new Map(); // hlCoin -> timestamp (90초 중복 진입 방지)
+const ENTRY_DEBOUNCE_MS = 90 * 1000;
+
+function mergeUniqueOpenPositions(livePositions, trackedMap, executedList) {
+  const byCoin = new Map();
+  for (const p of (livePositions || [])) {
+    if (p?.hlCoin) byCoin.set(p.hlCoin, p);
+  }
+  for (const [coin, tr] of Object.entries(trackedMap || {})) {
+    if (coin && tr && !byCoin.has(coin)) byCoin.set(coin, tr);
+  }
+  for (const e of (executedList || [])) {
+    if (e?.hlCoin && !byCoin.has(e.hlCoin)) byCoin.set(e.hlCoin, e);
+  }
+  return Array.from(byCoin.values());
+}
 
 async function runHyperliquidScanAndTrade(triggerSource = '자동 스캔', notifyFn = null, scanOpts = {}) {
   if (hlScanBusy) return { ok: false, skipped: true, reason: '이미 스캔 진행 중' };
@@ -536,16 +552,40 @@ async function runHyperliquidScanAndTrade(triggerSource = '자동 스캔', notif
       const c = item.candidate;
       const hlCoin = c.hlCoin;
       if (enteringHlCoins.has(hlCoin)) continue;
+      if (hlRuntime.trackedPositions?.[hlCoin]) continue;
       if (livePositions.some(p => p.hlCoin === hlCoin) || executed.some(e => e.hlCoin === hlCoin)) continue;
 
-      const curOpenCount = livePositions.length + executed.length;
+      const lastEnt = lastEntryAtByCoin.get(hlCoin) || 0;
+      if (Date.now() - lastEnt < ENTRY_DEBOUNCE_MS) {
+        addHlLog('INFO', `[중복진입 디바운스] ${hlCoin} 최근 ${Math.round((Date.now() - lastEnt) / 1000)}초 전 진입 이력 — 차단`);
+        continue;
+      }
+
+      // [핵심 버그 수정] 해당 DEX 계좌 조회가 429로 실패한 상태라면 절대 맹목적 신규 진입 금지 (중복 진입 원천 차단)
+      const needDex = hlCoin.includes(':') ? 'xyz' : 'main';
+      if (acc.dexFetchOk && acc.dexFetchOk[needDex] !== true) {
+        addHlLog('INFO', `[DEX 조회 불완전 보류] ${needDex} 포지션 조회 실패(429) — ${hlCoin} 중복진입 방지를 위해 보류`);
+        continue;
+      }
+
+      // [수수료·휩쏘 방어] 너무 좁은 손절폭 차단 (xyz:GOLD 0.173% 수수료 등 비용이 1R을 잠식하는 진입 방지)
+      const liveStopDistPct = (Number(c.priceUsd) > 0 && Number(c.stopPriceUsd) > 0)
+        ? (Math.abs(Number(c.priceUsd) - Number(c.stopPriceUsd)) / Number(c.priceUsd)) * 100
+        : 0;
+      const minStopPct = hlCoin === 'xyz:GOLD' ? 0.55 : (c.isCrypto ? 0.55 : 0.45);
+      if (liveStopDistPct < minStopPct) {
+        addHlLog('INFO', `[손절폭 과소 차단] ${hlCoin} ${c.direction} 손절폭 ${liveStopDistPct.toFixed(2)}% < 최소 ${minStopPct}% (수수료·휩쏘 방어)`);
+        continue;
+      }
+
+      const allOpen = mergeUniqueOpenPositions(livePositions, hlRuntime.trackedPositions, executed);
+      const curOpenCount = allOpen.length;
       if (curOpenCount >= maxSlots) {
         addHlLog('INFO', `[4분할 슬롯 만석] 현재 ${curOpenCount}/${maxSlots}슬롯 보유 — ${hlCoin} ${c.direction} 스킵`);
         break;
       }
 
       // 동방향 캡 & 크립토 동방향 1슬롯 고정
-      const allOpen = [...livePositions, ...executed];
       const curSameDir = allOpen.filter(p => p.direction === c.direction).length;
       if (curSameDir >= maxSameDir) {
         addHlLog('INFO', `[동방향 클러스터 캡] ${c.direction} 이미 ${curSameDir}/${maxSameDir}슬롯 — ${hlCoin} 차단`);
@@ -594,6 +634,7 @@ async function runHyperliquidScanAndTrade(triggerSource = '자동 스캔', notif
       enteringHlCoins.add(hlCoin);
       try {
         const fill = await hl.executeHlEntry(c, slotMargin);
+        lastEntryAtByCoin.set(hlCoin, Date.now());
         usedMarginThisTick += Number(fill.marginUsd || slotMargin);
         const isPb = c.strategyType === 'TREND_PB';
         const execP = Number(fill.entryPriceUsd);
@@ -670,57 +711,186 @@ async function runHyperliquidScanAndTrade(triggerSource = '자동 스캔', notif
 }
 
 // ============================================================================
-// 4. 실시간 3초 트레일링 익절 감시 & 15초 거래소 실포지션 동기화
+// 4. 실시간 3초 트레일링 익절 감시 · 거래소 실포지션 동기화 · 재시작 자동복구
 // ============================================================================
 let hlMonitorBusy = false;
 let lastHlReconcileAt = 0;
+let lastHlAdoptCheckAt = 0;
+const missingReconcileCounts = new Map(); // hlCoin -> 연속 미보유 확인 횟수 (단발 429/지연 오탐 삭제 차단)
+
+function extractNativeSlForPosition(livePos, openOrders) {
+  const coin = livePos.hlCoin;
+  const isShort = livePos.direction === 'SHORT';
+  const entryP = Number(livePos.entryPriceUsd || 0);
+  if (entryP <= 0) return 0;
+
+  const coinOrders = (openOrders || []).filter(o => o.coin === coin && o.reduceOnly);
+  // 1순위: frontendOpenOrders의 명시적 Stop Market triggerPx
+  for (const o of coinOrders) {
+    const oType = String(o.orderType || '');
+    const trig = Number(o.triggerPx || 0);
+    if (trig > 0 && (/stop/i.test(oType) || (o.isTrigger && !/take\s*profit/i.test(oType)))) {
+      if (isShort ? trig > entryP : trig < entryP) return trig;
+    }
+  }
+  // 2순위: 손절 방향에 있는 reduceOnly triggerPx 또는 limitPx 보정
+  for (const o of coinOrders) {
+    const trig = Number(o.triggerPx || 0);
+    if (trig > 0 && (isShort ? trig > entryP : trig < entryP)) return trig;
+    const lim = Number(o.limitPx || 0);
+    if (lim > 0 && (isShort ? lim > entryP : lim < entryP)) {
+      return isShort ? Number((lim / 1.03).toFixed(5)) : Number((lim / 0.97).toFixed(5));
+    }
+  }
+  return 0;
+}
+
+function adoptUntrackedLivePositions(acc) {
+  if (!acc?.ok || !Array.isArray(acc.positions) || !acc.positions.length) return false;
+  let adoptedAny = false;
+  for (const livePos of acc.positions) {
+    const coin = livePos.hlCoin;
+    if (!coin || hlRuntime.trackedPositions?.[coin]) continue;
+    const entryP = Number(livePos.entryPriceUsd || 0);
+    if (entryP <= 0) continue;
+
+    const isShort = livePos.direction === 'SHORT';
+    const nativeSl = extractNativeSlForPosition(livePos, acc.openOrders);
+    const riskUnit = nativeSl > 0
+      ? Math.max(entryP * 0.0045, Math.abs(entryP - nativeSl))
+      : entryP * 0.012;
+    const slP = nativeSl > 0
+      ? nativeSl
+      : Number((isShort ? entryP + riskUnit : entryP - riskUnit).toFixed(5));
+    const tp1R = 1.15;
+    const baseLockR = 1.05;
+    const trailDistR = 0.45;
+    const tpCapR = 3.5;
+
+    hlRuntime.trackedPositions[coin] = {
+      symbol: livePos.symbol || coin,
+      hlCoin: coin,
+      direction: livePos.direction,
+      strategyType: 'STOPHUNT',
+      leverage: Number(livePos.leverage || 10),
+      entryPriceUsd: entryP,
+      qty: Number(livePos.qty || 0),
+      marginUsd: Number(livePos.marginUsedUsd || 0),
+      notionalUsd: Number(livePos.positionValueUsd || 0),
+      stopPriceUsd: slP,
+      tp1PriceUsd: Number((isShort ? entryP - riskUnit * tp1R : entryP + riskUnit * tp1R).toFixed(5)),
+      tp2PriceUsd: Number((isShort ? entryP - riskUnit * tpCapR : entryP + riskUnit * tpCapR).toFixed(5)),
+      tpCapPriceUsd: Number((isShort ? entryP - riskUnit * tpCapR : entryP + riskUnit * tpCapR).toFixed(5)),
+      baseLockR,
+      trailingDistR: trailDistR,
+      tpCapR,
+      tp1Reached: false,
+      nativeSlLocked: false,
+      bestPriceUsd: entryP,
+      trailingStopPriceUsd: null,
+      adopted: true,
+      openedAt: new Date(Date.now() - 60000).toISOString()
+    };
+    adoptedAny = true;
+    addHlLog('INFO', `[포지션 자동복구] ${coin} ${livePos.direction} ${livePos.leverage}x @ $${entryP} (SL $${slP} 기준 TP1/트레일링 추적 재개)`);
+  }
+  if (adoptedAny) saveHlRuntime();
+  return adoptedAny;
+}
 
 async function pollHyperliquidMonitor(notifyFn = null) {
   if (hlMonitorBusy || !hl.isHyperliquidConfigured()) return;
-  const trackedKeys = Object.keys(hlRuntime.trackedPositions || {});
-  if (!trackedKeys.length) return; // 열린 봇 포지션이 없으면 불필요한 3초 폴링 생략 (429 완전 방지)
   const now = Date.now();
+  const initialTrackedKeys = Object.keys(hlRuntime.trackedPositions || {});
+
+  // 열린 추적 포지션이 없더라도 60초마다 1회 실계좌 포지션 자동복구 점검 (Render 재배포/재시작 시 추적 끊김 원천 방지)
+  if (!initialTrackedKeys.length) {
+    if (now - lastHlAdoptCheckAt < 60000) return;
+    hlMonitorBusy = true;
+    lastHlAdoptCheckAt = now;
+    try {
+      const acc = await hl.fetchHlAccountState().catch(() => null);
+      if (acc?.ok) adoptUntrackedLivePositions(acc);
+    } finally {
+      hlMonitorBusy = false;
+    }
+    return;
+  }
+
   const shouldReconcile = now - lastHlReconcileAt >= 30000;
 
   hlMonitorBusy = true;
   try {
-    // 1) 15초마다 거래소 실포지션 동기화 (네이티브 SL/TP 트리거 체결 감지!)
+    // 1) 30초마다 거래소 실포지션 동기화 (미추적 포지션 자동복구 + 오탐 없는 안전한 외부청산 감지!)
     if (shouldReconcile) {
       lastHlReconcileAt = now;
+      lastHlAdoptCheckAt = now;
       const acc = await hl.fetchHlAccountState().catch(() => null);
       if (acc?.ok) {
+        adoptUntrackedLivePositions(acc);
+
         const liveCoinSet = new Set((acc.positions || []).map(p => p.hlCoin));
         for (const coin of Object.keys(hlRuntime.trackedPositions || {})) {
-          if (!liveCoinSet.has(coin)) {
-            const closedTracked = hlRuntime.trackedPositions[coin];
-            delete hlRuntime.trackedPositions[coin];
-            // 최근 userFills에서 실제 실현 손익 확인
-            let realizedStr = '거래소 네이티브 TP/SL 또는 수동 청산 완료';
-            let isLoss = false;
-            try {
-              const fillsOut = await hl.fetchHlUserFills(null, 20);
-              const matched = (fillsOut.closedTrades || []).find(t => t.coin === coin && now - t.time < 10 * 60e3);
-              if (matched) {
-                isLoss = matched.netPnlUsd < 0;
-                realizedStr = `실현손익 ${matched.netPnlUsd >= 0 ? '+' : ''}$${matched.netPnlUsd} (수수료 $${matched.feeUsd} · 청산가 $${matched.px})`;
-              }
-            } catch {}
+          const trackedPos = hlRuntime.trackedPositions[coin];
+          const needDex = coin.includes(':') ? 'xyz' : 'main';
 
-            if (isLoss && closedTracked) {
-              const cdMin = closedTracked.strategyType === 'TREND_PB' ? 120 : 60;
-              hlRuntime.symbolCooldowns[coin] = now + cdMin * 60e3;
-              if (!hlRuntime.recentSlEvents[closedTracked.direction]) hlRuntime.recentSlEvents[closedTracked.direction] = [];
-              hlRuntime.recentSlEvents[closedTracked.direction].push(now);
-            }
-            saveHlRuntime();
+          // [핵심 버그 수정] 해당 DEX 조회가 429로 실패했다면 절대 "청산됨"으로 판정하지 않음!
+          if (acc.dexFetchOk && acc.dexFetchOk[needDex] !== true) {
+            continue;
+          }
 
-            addHlLog('EXIT', `[거래소 자동청산 동기화] ${coin} ${closedTracked?.direction || ''} — ${realizedStr}`);
-            if (typeof notifyFn === 'function') {
-              await notifyFn(
-                `<b>[Hyperliquid 포지션 청산 완료 — ${coin}]</b>\n\n• ${realizedStr}\n• <b>현재 실제 자산:</b> $${acc.totalEquityUsd}`,
-                true
-              ).catch(() => null);
-            }
+          if (liveCoinSet.has(coin)) {
+            missingReconcileCounts.delete(coin);
+            continue;
+          }
+
+          // 진입 직후 25초 이내 반영 지연 보호
+          const posAgeMs = trackedPos?.openedAt ? (now - new Date(trackedPos.openedAt).getTime()) : 60000;
+          if (posAgeMs < 25000) {
+            continue;
+          }
+
+          // 최근 userFills에서 실제 청산 체결 존재 여부 먼저 확인
+          let matched = null;
+          try {
+            const fillsOut = await hl.fetchHlUserFills(null, 20);
+            matched = (fillsOut.closedTrades || []).find(t => t.coin === coin && now - t.time < 10 * 60e3) || null;
+          } catch {}
+
+          const missCount = (missingReconcileCounts.get(coin) || 0) + 1;
+          missingReconcileCounts.set(coin, missCount);
+
+          // 실제 청산 체결이 확인됐거나, 정상 DEX 조회에서 2회 연속(60초) 미보유 확인될 때만 추적 종료
+          if (!matched && missCount < 2) {
+            addHlLog('INFO', `[청산 확인 대기 1/2] ${coin} 거래소 일시 미노출 — 다음 30초 동기화에서 재확인 (오탐 삭제 방지)`);
+            continue;
+          }
+
+          missingReconcileCounts.delete(coin);
+          const closedTracked = hlRuntime.trackedPositions[coin];
+          delete hlRuntime.trackedPositions[coin];
+
+          let realizedStr = '거래소 네이티브 TP/SL 또는 수동 청산 완료';
+          let isLoss = false;
+          if (matched) {
+            isLoss = matched.netPnlUsd < 0;
+            realizedStr = `실현손익 ${matched.netPnlUsd >= 0 ? '+' : ''}$${matched.netPnlUsd} (수수료 $${matched.feeUsd} · 청산가 $${matched.px})`;
+          }
+
+          if (isLoss && closedTracked) {
+            const cdMin = closedTracked.strategyType === 'TREND_PB' ? 120 : 60;
+            hlRuntime.symbolCooldowns[coin] = now + cdMin * 60e3;
+            if (!hlRuntime.recentSlEvents[closedTracked.direction]) hlRuntime.recentSlEvents[closedTracked.direction] = [];
+            hlRuntime.recentSlEvents[closedTracked.direction].push(now);
+          }
+          saveHlRuntime();
+
+          addHlLog('EXIT', `[거래소 자동청산 동기화] ${coin} ${closedTracked?.direction || ''} — ${realizedStr}`);
+          if (typeof notifyFn === 'function') {
+            await notifyFn(
+              `<b>[Hyperliquid 포지션 청산 완료 — ${coin}]</b>\n\n• ${realizedStr}\n• <b>현재 실제 자산:</b> $${acc.totalEquityUsd}`,
+              true
+            ).catch(() => null);
           }
         }
       }
@@ -751,7 +921,6 @@ async function pollHyperliquidMonitor(notifyFn = null) {
       const tp1P = Number(pos.tp1PriceUsd);
       const tpCapP = Number(pos.tpCapPriceUsd);
       const baseLockPrice = isShort ? (entryP - riskUnit * baseLockR) : (entryP + riskUnit * baseLockR);
-      const minProfitPrice = isShort ? (entryP - riskUnit * 0.25) : (entryP + riskUnit * 0.25);
       const ageMs = pos.openedAt ? (now - new Date(pos.openedAt).getTime()) : 60000;
       const canLatchTp1 = ageMs >= 45000;
 
@@ -761,6 +930,9 @@ async function pollHyperliquidMonitor(notifyFn = null) {
 
       let shouldClose = false;
       let closeReason = '';
+      let justLatchedTp1 = false;
+      let latchedTrailStopP = 0;
+
       if (isShort) {
         const trailStopP = Number(Math.min(baseLockPrice, pos.bestPriceUsd + riskUnit * trailDistR).toFixed(5));
         if (pos.tp1Reached && pos.trailingStopPriceUsd !== trailStopP) {
@@ -773,12 +945,15 @@ async function pollHyperliquidMonitor(notifyFn = null) {
         } else if (curP >= stopP) {
           shouldClose = true;
           closeReason = `방어선(SL $${stopP}) 돌파 칼손절`;
-        } else if (pos.tp1Reached && curP >= trailStopP && curP <= minProfitPrice) {
+        } else if (pos.tp1Reached && curP >= trailStopP) {
+          // [핵심 버그 수정] minProfitPrice 상한 제거: 3초 갭 점프 시에도 반드시 즉시 트레일링 익절 실행!
           shouldClose = true;
           closeReason = `TP1 돌파 후 ${trailDistR}R 트레일링 익절 (최저 $${pos.bestPriceUsd} → $${trailStopP})`;
-        } else if (canLatchTp1 && curP <= tp1P) {
+        } else if (!pos.tp1Reached && canLatchTp1 && curP <= tp1P) {
           pos.tp1Reached = true;
           pos.trailingStopPriceUsd = trailStopP;
+          justLatchedTp1 = true;
+          latchedTrailStopP = trailStopP;
           dirty = true;
         }
       } else {
@@ -793,13 +968,33 @@ async function pollHyperliquidMonitor(notifyFn = null) {
         } else if (curP <= stopP) {
           shouldClose = true;
           closeReason = `방어선(SL $${stopP}) 이탈 칼손절`;
-        } else if (pos.tp1Reached && curP <= trailStopP && curP >= minProfitPrice) {
+        } else if (pos.tp1Reached && curP <= trailStopP) {
+          // [핵심 버그 수정] minProfitPrice 하한 제거: 3초 갭 하락 시에도 반드시 즉시 트레일링 익절 실행!
           shouldClose = true;
           closeReason = `TP1 돌파 후 ${trailDistR}R 트레일링 익절 (최고 $${pos.bestPriceUsd} → $${trailStopP})`;
-        } else if (canLatchTp1 && curP >= tp1P) {
+        } else if (!pos.tp1Reached && canLatchTp1 && curP >= tp1P) {
           pos.tp1Reached = true;
           pos.trailingStopPriceUsd = trailStopP;
+          justLatchedTp1 = true;
+          latchedTrailStopP = trailStopP;
           dirty = true;
+        }
+      }
+
+      // TP1 최초 도달 시 거래소 네이티브 SL도 수익 보존선(+1.05R / +1.25R)으로 안전 이동 (서버 재시작에도 수익 보장!)
+      if (justLatchedTp1 && !pos.nativeSlLocked && latchedTrailStopP > 0) {
+        pos.nativeSlLocked = true;
+        addHlLog('INFO', `[TP1 도달 · 수익 보존선 락] ${coin} ${pos.direction} — 트레일링 가동 & 거래소 SL → $${latchedTrailStopP} 이동 시도`);
+        if (typeof hl.moveHlNativeStopLoss === 'function') {
+          hl.moveHlNativeStopLoss(coin, pos.direction, pos.qty, latchedTrailStopP)
+            .then(mv => {
+              if (mv?.ok) {
+                addHlLog('INFO', `[네이티브 SL 수익락 완료] ${coin} 거래소 SL → $${mv.newSlPx} (기존 ${mv.replacedCount}건 교체)`);
+              } else {
+                addHlLog('INFO', `[네이티브 SL 수익락 보류] ${coin}: ${mv?.error || '봇 3초 트레일링으로 계속 감시'}`);
+              }
+            })
+            .catch(() => {});
         }
       }
 
