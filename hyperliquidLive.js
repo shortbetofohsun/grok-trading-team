@@ -45,7 +45,7 @@ const HL_SH_MAX_LEVERAGE = 40; // 스탑헌팅 종목별 거래소 최대레버�
 const HL_LIQ_GUARD_RISK_PCT = 65; // 격리마진 강제청산 원천 차단: 1R 손절 시 슬롯 증거금 최대 65% 이내 제한
 const HL_MIN_NOTIONAL_USD = 10.5; // Hyperliquid perp 최소 주문 금액($10) 안전 여유
 const HL_DEFAULT_SLIPPAGE_BPS = 55; // IOC 시장가 슬리피지 허용치 (0.55%)
-const META_CACHE_TTL_MS = 60 * 60 * 1000; // 60분 캐시 (perpDexs/meta 429 방지)
+const META_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6시간 캐시 + 429 시 기존 캐시 폴백 (perpDexs/meta 429 원천 방지)
 
 const HL_OPTION_B_MAP = {
   HYPE: {
@@ -492,35 +492,59 @@ async function hlInfoPost(payload, opts = {}) {
   throw lastErr || new Error(`Hyperliquid /info ${payload?.type} failed`);
 }
 
+let inFlightMetaRefresh = null;
+
 async function refreshHlMetaCache(force = false) {
   const cfg = getHlEnvConfig();
   const now = Date.now();
-  if (
-    !force &&
-    metaCache.fetchedAt > 0 &&
-    metaCache.isTestnet === cfg.isTestnet &&
-    now - metaCache.fetchedAt < META_CACHE_TTL_MS &&
-    metaCache.mainUniverse.length > 0
-  ) {
+  const hasValidCached = metaCache.fetchedAt > 0 && metaCache.isTestnet === cfg.isTestnet && metaCache.mainUniverse.length > 0;
+  if (!force && hasValidCached && now - metaCache.fetchedAt < META_CACHE_TTL_MS) {
     return metaCache;
   }
+  if (!force && inFlightMetaRefresh) {
+    return inFlightMetaRefresh;
+  }
 
-  const perpDexs = await hlInfoPost({ type: 'perpDexs' });
-  const mainMeta = await hlInfoPost({ type: 'meta' });
-  const xyzMeta = await hlInfoPost({ type: 'meta', dex: 'xyz' }).catch(() => ({ universe: [] }));
+  const job = (async () => {
+    try {
+      const perpDexs = await hlInfoPost({ type: 'perpDexs' }).catch(() => (hasValidCached ? metaCache.perpDexs : null));
+      const mainMeta = await hlInfoPost({ type: 'meta' });
+      const xyzMeta = await hlInfoPost({ type: 'meta', dex: 'xyz' }).catch(() => ({
+        universe: hasValidCached ? metaCache.xyzUniverse : []
+      }));
 
-  const dexList = Array.isArray(perpDexs) ? perpDexs : [];
-  const xyzIdx = dexList.findIndex(d => d && d.name === 'xyz');
+      const dexList = Array.isArray(perpDexs) ? perpDexs : (hasValidCached ? metaCache.perpDexs : []);
+      const xyzIdx = dexList.findIndex(d => d && d.name === 'xyz');
+      const nextMain = Array.isArray(mainMeta?.universe) && mainMeta.universe.length > 0
+        ? mainMeta.universe
+        : (hasValidCached ? metaCache.mainUniverse : []);
+      const nextXyz = Array.isArray(xyzMeta?.universe) && xyzMeta.universe.length > 0
+        ? xyzMeta.universe
+        : (hasValidCached ? metaCache.xyzUniverse : []);
 
-  metaCache = {
-    fetchedAt: now,
-    isTestnet: cfg.isTestnet,
-    perpDexs: dexList,
-    mainUniverse: Array.isArray(mainMeta?.universe) ? mainMeta.universe : [],
-    xyzUniverse: Array.isArray(xyzMeta?.universe) ? xyzMeta.universe : [],
-    xyzDexIndex: xyzIdx >= 0 ? xyzIdx : 1
-  };
-  return metaCache;
+      metaCache = {
+        fetchedAt: Date.now(),
+        isTestnet: cfg.isTestnet,
+        perpDexs: dexList,
+        mainUniverse: nextMain,
+        xyzUniverse: nextXyz,
+        xyzDexIndex: xyzIdx >= 0 ? xyzIdx : (hasValidCached ? metaCache.xyzDexIndex : 1)
+      };
+      return metaCache;
+    } catch (err) {
+      // HTTP 429 등 일시 장애 시 기존 정상 메타 캐시가 있으면 그대로 폴백 사용 (진입 튕김 방지)
+      if (hasValidCached) {
+        metaCache.fetchedAt = Date.now() - META_CACHE_TTL_MS + 5 * 60 * 1000; // 5분 뒤 재시도
+        return metaCache;
+      }
+      throw err;
+    } finally {
+      inFlightMetaRefresh = null;
+    }
+  })();
+
+  inFlightMetaRefresh = job;
+  return job;
 }
 
 async function resolveHlAssetMeta(symbolOrCoin, forceRefresh = false) {
@@ -956,34 +980,56 @@ async function fetchHlAccountState(overrideAddress = null, opts = {}) {
       }
       const rawAbsMode = absEntry?.mode || 'unknown';
 
-      // 429 버스트 방지를 위해 2개씩 순차 웨이브로 부드럽게 조회
+      // 429 버스트 방지를 위해 2개씩 순차 웨이브로 조회 (frontendOpenOrders로 triggerPx/orderType까지 확보)
       const [spotCh, mainCh] = await Promise.all([
         hlInfoPost({ type: 'spotClearinghouseState', user }).catch(() => null),
-        hlInfoPost({ type: 'clearinghouseState', user })
+        hlInfoPost({ type: 'clearinghouseState', user }).catch(() => null)
       ]);
-      const [xyzCh, mainOrders] = await Promise.all([
+      const [xyzCh, mainOrdersRaw] = await Promise.all([
         hlInfoPost({ type: 'clearinghouseState', user, dex: 'xyz' }).catch(() => null),
-        hlInfoPost({ type: 'openOrders', user }).catch(() => [])
+        hlInfoPost({ type: 'frontendOpenOrders', user }).catch(() => null)
       ]);
-      const xyzOrders = await hlInfoPost({ type: 'openOrders', user, dex: 'xyz' }).catch(() => []);
+      const xyzOrdersRaw = await hlInfoPost({ type: 'frontendOpenOrders', user, dex: 'xyz' }).catch(() => null);
 
-      const spotBalances = Array.isArray(spotCh?.balances) ? spotCh.balances : [];
+      const spotOk = Boolean(spotCh && Array.isArray(spotCh.balances));
+      const mainOk = Boolean(mainCh && mainCh.marginSummary);
+      const xyzOk = Boolean(xyzCh && xyzCh.marginSummary);
+      const prevData = cached?.data || null;
+
+      // mainCh와 xyzCh 둘 다 실패하고 캐시도 없으면 에러 throw
+      if (!mainOk && !xyzOk) {
+        if (!opts.force && prevData) return prevData;
+        throw new Error('Hyperliquid clearinghouseState(main/xyz) 모두 조회 실패 (일시 429)');
+      }
+
+      const spotBalances = spotOk ? spotCh.balances : [];
       const spotUsdcRow = spotBalances.find(b => String(b?.coin || '').toUpperCase() === 'USDC' || Number(b?.token) === 0);
-      const spotUsdcTotal = Number(spotUsdcRow?.total || 0);
-      const spotUsdcHold = Number(spotUsdcRow?.hold || 0);
-      const spotUsdcFree = Math.max(0, spotUsdcTotal - spotUsdcHold);
-      const availAfterMaintRow = Array.isArray(spotCh?.tokenToAvailableAfterMaintenance)
+      const spotUsdcTotal = spotOk ? Number(spotUsdcRow?.total || 0) : Number(prevData?.spotUsdcTotal || 0);
+      const spotUsdcHold = spotOk ? Number(spotUsdcRow?.hold || 0) : Number(prevData?.marginUsedUsd || 0);
+      const spotUsdcFree = spotOk ? Math.max(0, spotUsdcTotal - spotUsdcHold) : Number(prevData?.spotUsdcFree || 0);
+      const availAfterMaintRow = spotOk && Array.isArray(spotCh?.tokenToAvailableAfterMaintenance)
         ? spotCh.tokenToAvailableAfterMaintenance.find(pair => Array.isArray(pair) && Number(pair[0]) === 0)
         : null;
-      const spotUsdcAvail = availAfterMaintRow ? Math.max(0, Number(availAfterMaintRow[1] || 0)) : spotUsdcFree;
+      const spotUsdcAvail = spotOk
+        ? (availAfterMaintRow ? Math.max(0, Number(availAfterMaintRow[1] || 0)) : spotUsdcFree)
+        : Number(prevData?.withdrawableUsd || spotUsdcFree);
 
-      const mainEq = Number(mainCh?.marginSummary?.accountValue || 0);
-      const mainWithdrawable = Number(mainCh?.withdrawable || 0);
-      const mainMarginUsed = Number(mainCh?.marginSummary?.totalMarginUsed || 0);
+      const prevMainPos = Array.isArray(prevData?.positions) ? prevData.positions.filter(p => p.dex !== 'xyz') : [];
+      const prevXyzPos = Array.isArray(prevData?.positions) ? prevData.positions.filter(p => p.dex === 'xyz') : [];
+      const prevMainOrders = Array.isArray(prevData?.openOrders) ? prevData.openOrders.filter(o => o.dex !== 'xyz') : [];
+      const prevXyzOrders = Array.isArray(prevData?.openOrders) ? prevData.openOrders.filter(o => o.dex === 'xyz') : [];
 
-      const xyzEq = Number(xyzCh?.marginSummary?.accountValue || 0);
-      const xyzWithdrawable = Number(xyzCh?.withdrawable || 0);
-      const xyzMarginUsed = Number(xyzCh?.marginSummary?.totalMarginUsed || 0);
+      const mainEq = mainOk ? Number(mainCh?.marginSummary?.accountValue || 0) : Number(prevData?.mainEquityUsd || 0);
+      const mainWithdrawable = mainOk ? Number(mainCh?.withdrawable || 0) : 0;
+      const mainMarginUsed = mainOk
+        ? Number(mainCh?.marginSummary?.totalMarginUsed || 0)
+        : prevMainPos.reduce((s, p) => s + Number(p.marginUsedUsd || 0), 0);
+
+      const xyzEq = xyzOk ? Number(xyzCh?.marginSummary?.accountValue || 0) : Number(prevData?.xyzEquityUsd || 0);
+      const xyzWithdrawable = xyzOk ? Number(xyzCh?.withdrawable || 0) : 0;
+      const xyzMarginUsed = xyzOk
+        ? Number(xyzCh?.marginSummary?.totalMarginUsed || 0)
+        : prevXyzPos.reduce((s, p) => s + Number(p.marginUsedUsd || 0), 0);
 
       // userAbstraction 일시 조회 실패 시에도 Spot USDC 구조(hold == mainEq+xyzEq 또는 Perp=0)로 통합계좌 안전 추론
       const isUnified = /unified|portfolio/i.test(rawAbsMode) || (
@@ -991,22 +1037,26 @@ async function fetchHlAccountState(overrideAddress = null, opts = {}) {
           (mainEq === 0 && xyzEq === 0) ||
           (spotUsdcHold > 0 && Math.abs(spotUsdcHold - (mainEq + xyzEq)) < 0.05)
         )
-      );
+      ) || Boolean(prevData?.isUnified && !spotOk);
       const abstractionMode = isUnified && rawAbsMode === 'unknown' ? 'unifiedAccount' : (rawAbsMode === 'unknown' ? 'default' : rawAbsMode);
 
       // 통합계좌인데 spotCh가 일시 429로 null이면 이전 정상 캐시 유지 (0불 오표시 방지)
-      if (isUnified && !spotCh && !opts.force && cached?.data?.totalEquityUsd > 0) {
-        return cached.data;
+      if (isUnified && !spotOk && !opts.force && prevData?.totalEquityUsd > 0) {
+        return {
+          ...prevData,
+          dexFetchOk: { main: mainOk, xyz: xyzOk, spot: false },
+          isComplete: false
+        };
       }
 
-      const mainPos = normalizeClearinghousePositions(mainCh, 'main');
-      const xyzPos = normalizeClearinghousePositions(xyzCh, 'xyz');
+      // [핵심 버그 수정] xyzCh 또는 mainCh가 429로 null일 때 절대 빈 배열로 덮어쓰지 않고 직전 캐시 포지션 보존!
+      const mainPos = mainOk ? normalizeClearinghousePositions(mainCh, 'main') : prevMainPos;
+      const xyzPos = xyzOk ? normalizeClearinghousePositions(xyzCh, 'xyz') : prevXyzPos;
       const positions = [...mainPos, ...xyzPos];
 
-      const openOrders = [
-        ...(Array.isArray(mainOrders) ? mainOrders.map(o => ({ ...o, dex: 'main' })) : []),
-        ...(Array.isArray(xyzOrders) ? xyzOrders.map(o => ({ ...o, dex: 'xyz' })) : [])
-      ];
+      const mainOrders = Array.isArray(mainOrdersRaw) ? mainOrdersRaw.map(o => ({ ...o, dex: 'main' })) : prevMainOrders;
+      const xyzOrders = Array.isArray(xyzOrdersRaw) ? xyzOrdersRaw.map(o => ({ ...o, dex: 'xyz' })) : prevXyzOrders;
+      const openOrders = [...mainOrders, ...xyzOrders];
 
       const totalUnrealizedPnlUsd = positions.reduce((acc, p) => acc + Number(p.unrealizedPnlUsd || 0), 0);
       const totalMarginUsedUsd = mainMarginUsed + xyzMarginUsed;
@@ -1016,8 +1066,8 @@ async function fetchHlAccountState(overrideAddress = null, opts = {}) {
       if (isUnified) {
         // Hyperliquid 통합계좌(unifiedAccount)에서는 spotClearinghouseState의 USDC total 자체가
         // 가용현금(available) + 격리마진(hold, 실시간 미실현손익 포함)의 정확한 실제 총자산임.
-        totalEquityUsd = spotCh ? spotUsdcTotal : (mainEq + xyzEq);
-        withdrawableUsd = spotCh ? spotUsdcAvail : Math.max(mainWithdrawable, xyzWithdrawable);
+        totalEquityUsd = spotOk ? spotUsdcTotal : (prevData?.totalEquityUsd || (mainEq + xyzEq));
+        withdrawableUsd = spotOk ? spotUsdcAvail : (prevData?.withdrawableUsd ?? Math.max(mainWithdrawable, xyzWithdrawable));
       } else {
         totalEquityUsd = mainEq + xyzEq;
         withdrawableUsd = mainWithdrawable + xyzWithdrawable;
@@ -1028,6 +1078,8 @@ async function fetchHlAccountState(overrideAddress = null, opts = {}) {
         user,
         abstractionMode,
         isUnified,
+        dexFetchOk: { main: mainOk, xyz: xyzOk, spot: spotOk },
+        isComplete: mainOk && xyzOk && (!isUnified || spotOk),
         totalEquityUsd: Number(totalEquityUsd.toFixed(2)),
         mainEquityUsd: Number(mainEq.toFixed(2)),
         xyzEquityUsd: Number(xyzEq.toFixed(2)),
@@ -1386,6 +1438,74 @@ async function cancelHlOpenOrdersForAsset(symbolOrCoin, opts = {}) {
 }
 
 /**
+ * TP1 도달 시 거래소 네이티브 SL을 수익 보존선(+1.05R / +1.25R)으로 안전 이동:
+ *  1) 새 reduce-only SL 트리거 주문을 먼저 등록 (무보호 공백 0초 보장)
+ *  2) 새 주문 수락 확인 후에만 기존 구 SL 트리거 주문 취소
+ */
+async function moveHlNativeStopLoss(symbolOrCoin, direction, qty, newSlPx, opts = {}) {
+  const meta = await resolveHlAssetMeta(symbolOrCoin);
+  const isShort = String(direction || '').toUpperCase() === 'SHORT';
+  const closeIsBuy = isShort;
+  const slNum = Number(newSlPx || 0);
+  const qNum = Number(qty || 0);
+  if (!Number.isFinite(slNum) || slNum <= 0 || !Number.isFinite(qNum) || qNum <= 0) {
+    return { ok: false, error: '유효하지 않은 SL 가격/수량' };
+  }
+
+  const acc = await fetchHlAccountState(opts.accountAddress).catch(() => null);
+  const existingSlOrders = (acc?.openOrders || []).filter(o => {
+    if (o.coin !== meta.hlCoin) return false;
+    const oType = String(o.orderType || '');
+    if (/stop/i.test(oType)) return true;
+    // fallback: reduceOnly 이면서 trigger이고 Take Profit이 아닌 경우
+    if (o.reduceOnly && o.isTrigger && !/take\s*profit/i.test(oType)) return true;
+    return false;
+  });
+
+  // 기존 거래소 SL이 이미 새 SL보다 더 유리한(수익 잠금) 위치에 있다면 절대 후퇴시키지 않음
+  for (const oldSl of existingSlOrders) {
+    const oldTrig = Number(oldSl.triggerPx || 0);
+    if (oldTrig > 0) {
+      const alreadyBetter = isShort ? (oldTrig <= slNum) : (oldTrig >= slNum);
+      if (alreadyBetter) {
+        return { ok: true, skipped: true, newSlPx: oldTrig, replacedCount: 0 };
+      }
+    }
+  }
+
+  const slTriggerStr = formatHlPrice(slNum, meta.szDecimals, 'round');
+  const slExecPx = closeIsBuy ? slNum * 1.03 : slNum * 0.97;
+  const qtyStr = formatHlSize(qNum, meta.szDecimals);
+
+  const placeResp = await hlExchangePost({
+    type: 'order',
+    orders: [
+      {
+        a: meta.assetId,
+        b: closeIsBuy,
+        p: formatHlPrice(slExecPx, meta.szDecimals, closeIsBuy ? 'ceil' : 'floor'),
+        s: qtyStr,
+        r: true,
+        t: { trigger: { isMarket: true, triggerPx: slTriggerStr, tpsl: 'sl' } }
+      }
+    ],
+    grouping: 'na'
+  }, opts);
+
+  const firstStatus = extractOrderStatuses(placeResp)[0];
+  if (!firstStatus || firstStatus.error) {
+    return { ok: false, error: firstStatus?.error || '새 네이티브 SL 등록 실패' };
+  }
+
+  if (existingSlOrders.length > 0) {
+    const cancels = existingSlOrders.map(o => ({ a: meta.assetId, o: Number(o.oid) }));
+    await hlExchangePost({ type: 'cancel', cancels }, opts).catch(() => null);
+  }
+  invalidateHlAccountCache(opts.accountAddress);
+  return { ok: true, newSlPx: Number(slTriggerStr), replacedCount: existingSlOrders.length };
+}
+
+/**
  * 실전 청산:
  *  1) 해당 종목의 미체결 TP/SL 트리거 주문 전량 취소
  *  2) 거래소 실포지션 수량 조회 후 reduce-only IOC 반대 시장가 청산
@@ -1548,6 +1668,7 @@ module.exports = {
   setHlLeverage,
   executeHlEntry,
   cancelHlOpenOrdersForAsset,
+  moveHlNativeStopLoss,
   executeHlClose,
   executeHlCloseAll,
   executeHlRoundtripTest
