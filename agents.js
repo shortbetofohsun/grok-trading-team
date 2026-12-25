@@ -619,10 +619,10 @@ function analyzeTrendPullbackCandidate(item, candles, sessionInfo, varInfo = nul
   if (rawRisk <= 0) {
     return { ...baseOut, eligibleSession: true, regimeReady: true, direction, rsi, reason: '스윙 손절선 역전' };
   }
-  const riskUnit = Math.max(execPrice * 0.0035, Math.min(rawRisk, atr * 1.8));
+  const riskUnit = Math.max(execPrice * 0.0045, Math.min(rawRisk, atr * 1.8));
   const stopDistPct = Number(((riskUnit / execPrice) * 100).toFixed(2));
-  if (stopDistPct < 0.35 || stopDistPct > 2.20) {
-    return { ...baseOut, eligibleSession: true, regimeReady: true, direction, rsi, reason: `손절폭 기준 외 (${stopDistPct}% · 허용 0.35~2.20%)` };
+  if (stopDistPct < 0.45 || stopDistPct > 2.20) {
+    return { ...baseOut, eligibleSession: true, regimeReady: true, direction, rsi, reason: `손절폭 기준 외 (${stopDistPct}% · 허용 0.45~2.20%)` };
   }
 
   // 리스크 패리티 자동 레버리지: 1R 손실 ≈ 슬롯 증거금 15% (계좌 전체 ~5%)
@@ -1038,7 +1038,7 @@ function analyzeStopHuntCandidate(item, candles, sourceName, sessionInfo, varInf
   if (direction === 'SHORT') {
     const highBound = Math.max(windowHigh, markPrice, execPrice);
     const rawStop = highBound * (1 + (item.stopBufferPct || 0.25) / 100);
-    const effStopDist = Math.max(execPrice * 0.0015, Math.min(Math.abs(rawStop - execPrice), huntRange * slCapRatio));
+    const effStopDist = Math.max(execPrice * 0.0045, Math.min(Math.abs(rawStop - execPrice), huntRange * slCapRatio));
     stopPriceUsd = formatPricePrecise(execPrice + effStopDist);
     const structTarget = Math.min(anchorPrice, bbMid);
     const structDist = Math.max(0, execPrice - structTarget);
@@ -1049,7 +1049,7 @@ function analyzeStopHuntCandidate(item, candles, sourceName, sessionInfo, varInf
   } else {
     const lowBound = Math.min(windowLow, markPrice, execPrice);
     const rawStop = lowBound * (1 - (item.stopBufferPct || 0.25) / 100);
-    const effStopDist = Math.max(execPrice * 0.0015, Math.min(Math.abs(execPrice - rawStop), huntRange * slCapRatio));
+    const effStopDist = Math.max(execPrice * 0.0045, Math.min(Math.abs(execPrice - rawStop), huntRange * slCapRatio));
     stopPriceUsd = formatPricePrecise(execPrice - effStopDist);
     const structTarget = Math.max(anchorPrice, bbMid);
     const structDist = Math.max(0, structTarget - execPrice);
